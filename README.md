@@ -1,62 +1,80 @@
 # JointSysID
 
-JointSysID 是用于单关节模组台架实验的工具集，覆盖 JMCU 电机数据采集、最小二乘参数辨识和摩擦前馈补偿对照测试。辨识输出包括库仑摩擦、粘性阻尼和输出轴等效转动惯量，可用于设置仿真模型或辅助确定训练参数。
+JointSysID 是单关节模组台架工具，覆盖 JMCU 电机采集、最小二乘辨识、数据分析和摩擦前馈补偿对照。辨识核心以记录文件为输入，可在没有电机和 CAN 驱动的电脑上运行。
 
-## 从哪里开始
+`experiment/` 提供命令、实验流程和示例配置，`identification/` 提供独立的数值拟合，`motor/` 实现电机接口和 JMCU 适配，`data/` 保存本地实验结果。当前 JMCU 后端支持 Ubuntu SocketCAN 和 Windows Kvaser CANlib，其他电机可实现 [单电机接口](motor/motor.hpp)。
 
-| 手头条件 | 使用入口 |
-| --- | --- |
-| 已有采集 CSV，需要拟合参数 | 在开发电脑运行 Python 离线辨识。 |
-| 有装好 JMCU 模组的台架，需要采集 CSV | 在 Linux 上编译 `single_module_identification`，用 SocketCAN 接入模组。 |
-| 已有参数，需要验证补偿效果 | 使用 ROS 2 构建中的 `single_module_compensation_test`，分别做开启和关闭补偿的试验。 |
+## 安装与编译
 
-主要目录为 [JMCU 通信库](src/libraries/motor_control)、[参数辨识与补偿测试包](src/tools/raitdog_parameter_identification)、[Tronlong 编译与上传脚本](src/deploy/raitdog_rt_gateway)。参数辨识包也保留了原工程的 ROS 2 整机关节辨识入口。
-
-## 离线辨识
-
-在仓库根目录执行。需要 Python 3.10 或更新版本。先把实测 CSV 放到 `data/raw/run_01/`，或用 `--input` 指向其实际位置。
+需要 Python 3.10 或更新版本、CMake 3.20 或更新版本、C++17 编译器和 yaml-cpp 开发库。运行 Python 测试还需要 pytest，构建原生测试需要 GTest。
 
 ```bash
-python3 -m pip install ./src/tools/raitdog_parameter_identification
-python3 src/tools/raitdog_parameter_identification/scripts/identify_from_file.py \
-  --config src/tools/raitdog_parameter_identification/config/motor_02_offline_identification.yaml \
-  --input data/raw/run_01/raw_measurements.csv \
-  --output-dir data/result/run_01 \
-  --joint-names joint_01
+python -m pip install -e .
+cmake -S . -B build/native -DBUILD_TESTING=ON
+cmake --build build/native --parallel
+ctest --test-dir build/native --output-on-failure
+cmake --install build/native --prefix build/installed
 ```
 
-示例配置使用 CSV 中的 `timestamp_s`、`velocity_rad_s` 和 `torque_nm`。程序由速度估计加速度，并以带非负约束的最小二乘拟合参数，同时提供拟合诊断。结果包括 `result.yaml`、`result.json` 和诊断图。检查有效样本数、条件数、验证误差和警告，并随结果记录转矩来源、参数所在轴和台架负载。
+Ubuntu 使用 SocketCAN。先按 CAN 适配器的说明安装驱动并配置接口。Windows 使用 Visual Studio C++ 开发环境和 Kvaser CANlib SDK，配置命令需要指定 SDK 头文件和 x64 库的实际位置。
 
-## 单模组采集
+```powershell
+python -m pip install -e .
+cmake -S . -B build/native -DBUILD_TESTING=ON -DMOTOR_CONTROL_ENABLE_SOCKETCAN=OFF -DMOTOR_CONTROL_ENABLE_KVASER=ON -DKVASER_CANLIB_INCLUDE_DIR="C:/path/to/canlib/include" -DKVASER_CANLIB_LIBRARY="C:/path/to/canlib/x64/canlib32.lib"
+cmake --build build/native --config Release --parallel
+ctest --test-dir build/native -C Release --output-on-failure
+cmake --install build/native --config Release --prefix build/installed
+```
 
-Linux 开发机需要 CMake 3.20 或更新版本、C++17 编译器和 `yaml-cpp` 开发包。从仓库根目录编译并做配置预检。
+Kvaser 的库文件名和路径以安装的 SDK 为准。只做离线拟合或分析时，安装 Python 包即可。
+
+## 实验流程
+
+命令在仓库根目录执行。先复制 `experiment/config/jmcu_collect.yaml` 和 `jmcu_compensation.yaml`，按实际模组填写 `backend`、`interface` 或 `channel`、节点和 CAN ID、激励、限幅及增益。Windows 选择 `backend: kvaser` 并填写 Kvaser 通道号。示例参数来自既有实验，需按自己的电机和台架重新确认。
+
+上台架前确认模组固定、允许行程、接线和独立急停，停止同一总线上的其他发帧程序。先做不连接设备的预检。
 
 ```bash
-cmake -S src/tools/raitdog_parameter_identification/standalone -B build/single_module
-cmake --build build/single_module -j
-build/single_module/single_module_identification \
-  --config src/tools/raitdog_parameter_identification/config/motor_02_identification.yaml \
-  --output data/raw/run_01 --dry-run
+jointsysid collect --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_collect.yaml --dry-run
 ```
 
-`--dry-run` 只检查配置，不打开 CAN。上台架前，在配置副本中按实物核对接口、波特率、节点、收发 ID、激励和限幅，停止同一总线上的其他发帧程序，并确认机械固定和独立急停可用。预检和台架检查完成后，去掉 `--dry-run` 才会采集，输出为 `raw_measurements.csv` 和 `metadata.json`。ARM64 板端构建和部署见 [Tronlong 单电机操作手册](src/tools/raitdog_parameter_identification/docs/raitdog_tronlong_single_motor_identification_zh.md)。
-
-## 补偿对照测试
-
-当前补偿测试入口随 ROS 2 包构建。以下命令以 ROS 2 Humble 为例，需要已安装 `ros2_control` 开发依赖、`colcon` 和 `yaml-cpp`。
+确认配置和台架条件后，去掉 `--dry-run` 采集。程序记录名义采样时间、实际观察时间、反馈时间、位置、速度和转矩。然后辨识和分析。
 
 ```bash
-source /opt/ros/humble/setup.bash
-colcon build --packages-select motor_control raitdog_parameter_identification \
-  --cmake-args -DMOTOR_CONTROL_ENABLE_SOCKETCAN=ON -DMOTOR_CONTROL_BUILD_TESTS=OFF
-source install/setup.bash
-ros2 run raitdog_parameter_identification single_module_compensation_test \
-  --config src/tools/raitdog_parameter_identification/config/motor_01_compensation_test.yaml \
-  --dry-run
+jointsysid identify --run-id run_01 --config experiment/config/offline_identification.yaml
+jointsysid analyze --run-id run_01
 ```
 
-把同一模组的辨识结果填进补偿测试配置副本。保持轨迹、PD 增益和负载一致，分别运行补偿关闭与开启的试验，并指定不同的输出目录。对照跟踪误差及运动表现，操作方法见 [单模组前馈补偿测试说明](src/tools/raitdog_parameter_identification/docs/single_module_compensation_test.md)。
+已有 CSV 可通过 `jointsysid identify --run-id run_01 --config experiment/config/offline_identification.yaml --input /path/to/raw_measurements.csv` 导入。分析同一外部文件时也需给 `analyze` 指定 `--input`。旧 CSV 可读，未知的转矩来源和轴侧会标记为 `unknown`。
 
-## 许可证
+默认辨识用普通最小二乘。需要复算原有带非负约束的正则化结果时，在 `identify` 命令后加 `--solver nonnegative`。检查 `valid`、回归矩阵秩、条件数、有效样本和验证误差。参数代表台架上的等效动力学，需要结合实际负载和转矩反馈来源判断，再用于训练。
 
-[Apache-2.0](LICENSE)
+## 补偿对照
+
+确认辨识结果有效后，使用同一个配置及参数文件分别进行 OFF 与 ON 试验。先运行两种模式的预检，确认模型和开关状态。
+
+```bash
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_compensation.yaml --mode off --dry-run
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_compensation.yaml --mode on --dry-run
+```
+
+确认试验条件后分别去掉 `--dry-run`。两次测试需要保持轨迹、增益、负载和其他配置一致。程序将两次数据写到独立目录并检查配置和参数是否一致。补偿控制使用位置跟踪与辨识参数计算的前馈转矩，试验完成后生成位置和速度跟踪图。
+
+两次试验完成后运行 `jointsysid analyze --run-id run_01 --overwrite`，在 `analysis/compensation_comparison.json` 查看两次位置误差、速度误差和反馈转矩的均方根值。
+
+## 数据目录
+
+每个 `run-id` 对应 `data/runs/<run-id>/`。采集输出位于 `raw/`，辨识输出位于 `identification/`，分析图位于 `analysis/`，补偿结果位于 `compensation/off/` 和 `compensation/on/`。重复采集或补偿试验使用新运行名，分析图可通过 `analyze --overwrite` 更新。配置快照、原始 CSV 和元数据一起保留。
+
+辨识模型为 `τ = Fc·sign(v) + B·v + J·a`，加速度由速度经 Savitzky–Golay 滤波微分得到。`Fc`、`B` 和 `J` 依次为库仑摩擦、粘性阻尼和输出轴等效惯量。回归使用名义采样时间，结果同时报告重复反馈时间和最大反馈间隔。
+
+## 开发与验证
+
+```bash
+python -m pip install pytest
+python -m pytest identification/test experiment/test/test_cli.py
+```
+
+更换电机时实现 `motor/motor.hpp` 中的 `IMotor`，参考 `motor/jmcu_motor.cpp` 完成连接、MIT 命令、状态读取和停机。命令和状态使用 `motor_control` 类型，单位为弧度、弧度每秒和牛米。辨识只使用文件，电机驱动适配不会改变离线拟合接口。
+
+本仓库从原部署工程的单模组工具迁移，协议、控制循环和拟合代码沿用既有实现。许可证见 [LICENSE](LICENSE)。

@@ -1,0 +1,65 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include "motor.hpp"
+#include <string>
+#include <vector>
+
+namespace raitdog_parameter_identification {
+
+struct SingleModuleConfig {
+  std::string torque_source{"drive_feedback"};
+  std::string axis_side{"unknown"};
+  std::string load_description{"unknown"};
+  std::string backend;
+  int channel{0};
+  std::string interface_name{"can0"};
+  int bitrate{1'000'000};
+  int transmit_period_ms{2};
+  std::uint8_t node{2};
+  std::uint32_t command_id{0x002};
+  std::uint32_t feedback_id{0x006};
+
+  double sample_rate_hz{500.0};
+  double settle_time_s{1.0};
+  double excitation_duration_s{10.0};
+  std::vector<double> excitation_frequencies_hz{0.5};
+  std::vector<double> excitation_amplitudes_nm{0.2};
+
+  double hold_kp{2.0};
+  double hold_kd{0.1};
+  double excitation_kp{0.0};
+  double excitation_kd{0.0};
+
+  double max_position_delta_rad{0.75};
+  double max_velocity_rad_s{8.0};
+  double max_torque_nm{1.0};
+  double max_temperature_c{80.0};
+  double startup_timeout_s{3.0};
+  double feedback_timeout_s{0.05};
+  bool feedback_continuity_enabled{true};
+
+  std::string output_dir{"raitdog_single_module_run"};
+  bool overwrite{false};
+  bool dry_run{false};
+};
+
+class SingleModuleIdentificationRunner {
+ public:
+  static bool parseArguments(int argc, char **argv, SingleModuleConfig &config,
+                             std::string &error);
+  static std::string usage();
+  static bool validate(const SingleModuleConfig &config, std::string &error);
+  static double multisineTorque(const SingleModuleConfig &config, double time_s);
+  static double excitationTorque(const SingleModuleConfig &config, double time_s);
+
+  explicit SingleModuleIdentificationRunner(SingleModuleConfig config, std::unique_ptr<jointsysid::IMotor> motor = nullptr);
+  int run();
+
+ private:
+  SingleModuleConfig config_;
+  std::unique_ptr<jointsysid::IMotor> motor_;
+};
+
+}  // namespace raitdog_parameter_identification

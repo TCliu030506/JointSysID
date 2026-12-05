@@ -1,0 +1,36 @@
+# 单电机模组摩擦参数辨识配置
+# --dry-run、--overwrite 等运行控制开关仍通过命令行指定。
+
+# Linux SocketCAN 使用 socketcan 和 interface。Windows 使用 kvaser 和 channel。
+backend: socketcan
+channel: 0
+interface: can0
+torque_source: drive_feedback
+axis_side: unknown
+load_description: unknown
+bitrate: 1000000
+transmit_period_ms: 2
+node: 2
+command_id: 0x002
+feedback_id: 0x006
+
+sample_rate_hz: 500.0
+settle_time_s: 1.0
+duration_s: 40.0
+excitation_amplitudes_nm: [2.00, 1.50, 1.00, 0.70, 0.45, 0.25]
+excitation_frequencies_hz: [0.10, 0.20, 0.35, 0.55, 0.85, 1.20]
+
+hold_kp: 2.0
+hold_kd: 0.1
+excitation_kp: 0.0
+excitation_kd: 0.0
+
+max_position_delta_rad: 2.0
+max_velocity_rad_s: 12.0
+max_torque_nm: 150.0
+max_temperature_c: 80.0
+startup_timeout_s: 3.0
+feedback_timeout_s: 0.05
+feedback_continuity_enabled: true
+
+output_dir: data/runs/example/raw

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jointsysid"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "PyYAML", "matplotlib"]
+
+[project.scripts]
+jointsysid = "experiment.cli:main"
+
+[tool.setuptools]
+packages = ["experiment", "raitdog_identification_core"]
+py-modules = ["identify_from_file", "plot_compensation_result"]
+
+[tool.setuptools.package-dir]
+experiment = "experiment"
+raitdog_identification_core = "identification/raitdog_identification_core"
+"" = "experiment"
