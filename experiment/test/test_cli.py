@@ -90,6 +90,7 @@ def test_compensation_comparison_rejects_different_experiment_config(tmp_path, m
 
 def test_interrupt_is_forwarded_and_child_is_waited(monkeypatch):
     import signal
+    import sys
     from experiment.cli import run_native
 
     class Child:
@@ -106,7 +107,8 @@ def test_interrupt_is_forwarded_and_child_is_waited(monkeypatch):
     monkeypatch.setattr("experiment.cli.subprocess.Popen", lambda *args, **kwargs: child)
     assert run_native(["fake"]) == 1
     assert child.waits == 2
-    assert child.received == signal.SIGINT
+    expected = signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGINT
+    assert child.received == expected
 
 
 def test_analysis_compares_compensation_runs(tmp_path):

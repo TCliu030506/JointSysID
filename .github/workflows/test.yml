@@ -1,0 +1,53 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libyaml-cpp-dev libgtest-dev
+          python -m pip install . pytest
+      - name: Test Python
+        run: python -m pytest identification/test experiment/test/test_cli.py
+      - name: Build and test native programs
+        run: |
+          cmake -S . -B build/native -DBUILD_TESTING=ON
+          cmake --build build/native --parallel 2
+          ctest --test-dir build/native --output-on-failure
+          cmake --install build/native --prefix build/installed
+
+  windows-offline:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install Python dependencies
+        run: python -m pip install . pytest
+      - name: Test Python
+        run: python -m pytest identification/test experiment/test/test_cli.py
+      - name: Install native test dependencies
+        shell: pwsh
+        run: vcpkg install yaml-cpp:x64-windows gtest:x64-windows
+      - name: Build and test without a CAN device
+        shell: pwsh
+        run: |
+          cmake -S . -B build/native -DBUILD_TESTING=ON -DMOTOR_CONTROL_ENABLE_SOCKETCAN=OFF -DMOTOR_CONTROL_ENABLE_KVASER=OFF "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/native --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build/native -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install build/native --config Release --prefix build/installed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
