@@ -1,0 +1,33 @@
+# 单模组前馈补偿效果测试配置
+# 命令行参数可以覆盖这里的任意值。
+
+interface: can0
+node: 4
+command_id: 0x004
+feedback_id: 0x008
+bitrate: 1000000
+
+sample_rate_hz: 500.0
+settle_time_s: 2.0
+duration_s: 20.0
+position_amplitude_rad: 0.6
+excitation_frequency_hz: 0.1
+kp: 20.0
+kd: 0.4
+
+# 当前候选辨识结果
+coulomb_friction_nm: 3.17
+viscous_damping_nms_rad: 2.34
+equivalent_inertia_kgm2: 0.122
+compensation_enabled: false
+plot_enabled: true
+feedback_continuity_enabled: false
+
+max_position_delta_rad: 1.5
+max_velocity_rad_s: 12.0
+max_torque_nm: 150.0
+max_temperature_c: 80.0
+startup_timeout_s: 3.0
+feedback_timeout_s: 0.05
+
+output_dir: src/tools/raitdog_parameter_identification/data/single_module/raw/motor_04_compensation_on_03

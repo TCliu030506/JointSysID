@@ -1,0 +1,43 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 500
+    raitdog_identification_controller:
+      type: raitdog_parameter_identification/RaitdogIdentificationController
+
+raitdog_identification_controller:
+  ros__parameters:
+    joints:
+      - FL_hip_roll_joint
+      - FL_thigh_pitch_joint
+      - FL_knee_joint
+      - FL_wheel_joint
+      - FR_hip_roll_joint
+      - FR_thigh_pitch_joint
+      - FR_knee_joint
+      - FR_wheel_joint
+      - RL_hip_roll_joint
+      - RL_thigh_pitch_joint
+      - RL_knee_joint
+      - RL_wheel_joint
+      - RR_hip_roll_joint
+      - RR_thigh_pitch_joint
+      - RR_knee_joint
+      - RR_wheel_joint
+    sample_rate_hz: 500.0
+    settle_time_s: 2.0
+    excitation_duration_s: 10.0
+    inter_joint_settle_s: 1.0
+    torque_amplitudes_nm: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2,
+                           0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]
+    excitation_frequencies_hz: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+                                0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+    max_position_delta_rad: [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75,
+                             0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75]
+    max_velocity_rad_s: [8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0,
+                         8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0]
+    max_feedback_effort_nm: [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0,
+                             20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0]
+    hold_kp: 20.0
+    hold_kd: 0.5
+    output_dir: src/tools/raitdog_parameter_identification/data/raitdog/raw/robot_run_01
+    overwrite: false

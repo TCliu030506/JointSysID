@@ -1,0 +1,12 @@
+# Default file-only settings for output-axis Coulomb, viscous, and inertia fitting.
+velocity_deadband: 0.05  # rad/s; excludes low-speed samples.
+regularization: 1.0e-6  # non-negative Tikhonov weight.
+filter_method: savgol
+filter_window: 11       # odd samples; used when acceleration is absent.
+filter_polyorder: 3
+min_samples: 25
+validation_fraction: 0.2
+csv_column_map:
+  timestamp_s: timestamp_s
+  velocity_rad_s: velocity_rad_s
+  torque_nm: torque_nm

@@ -1,0 +1,31 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "windows-kvaser-debug",
+      "inherits": "windows-msvc-debug",
+      "binaryDir": "${sourceDir}/build/windows-kvaser-debug",
+      "cacheVariables": {
+        "MOTOR_CONTROL_ENABLE_KVASER": "ON",
+        "KVASER_CANLIB_INCLUDE_DIR": "$penv{KVASER_CANLIB_INCLUDE_DIR}",
+        "KVASER_CANLIB_LIBRARY": "$penv{KVASER_CANLIB_LIBRARY}"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-kvaser-debug",
+      "configurePreset": "windows-kvaser-debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-kvaser-debug",
+      "configurePreset": "windows-kvaser-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
+
