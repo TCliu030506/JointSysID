@@ -659,8 +659,8 @@ int SingleModuleIdentificationRunner::run() {
         bus->sendMitCommand(safe_command);
         std::this_thread::sleep_for(10ms);
       }
-      bus->disable();
     }
+    bus->disable();
     bus->close();
     const auto discontinuous_feedback =
         bus->statistics().discontinuous_feedback;

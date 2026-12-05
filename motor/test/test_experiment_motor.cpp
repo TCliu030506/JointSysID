@@ -16,6 +16,7 @@ struct Calls {
   int fail_command_at{0};
   int interrupt_at{0};
   bool report_fault{false};
+  bool fail_enable{false};
 };
 
 class FailingFeedbackMotor : public jointsysid::IMotor {
@@ -23,7 +24,7 @@ class FailingFeedbackMotor : public jointsysid::IMotor {
   explicit FailingFeedbackMotor(std::shared_ptr<Calls> calls, bool fail = true)
       : calls_(std::move(calls)), fail_(fail) {}
   bool connect() override { ++calls_->connects; return true; }
-  bool enable() override { return true; }
+  bool enable() override { return !calls_->fail_enable; }
   bool sendMitCommand(const motor_control::MotorCommand&) override {
     ++calls_->commands;
     if (calls_->commands == calls_->interrupt_at) std::raise(SIGINT);
@@ -133,6 +134,21 @@ TEST(ExperimentMotor, CommandFailureStopsAndDisables) {
       config, std::make_unique<FailingFeedbackMotor>(calls, false));
   EXPECT_NE(runner.run(), 0);
   EXPECT_EQ(calls->commands, 2);
+  EXPECT_EQ(calls->disables, 1);
+  EXPECT_EQ(calls->closes, 1);
+  std::filesystem::remove_all(directory);
+}
+
+TEST(ExperimentMotor, EnableFailureStillRequestsDisableAndCloses) {
+  auto calls = std::make_shared<Calls>();
+  calls->fail_enable = true;
+  auto directory = std::filesystem::temp_directory_path() / "jointsysid_enable_failure_test";
+  std::filesystem::remove_all(directory);
+  raitdog_parameter_identification::SingleModuleConfig config;
+  config.output_dir = directory.string();
+  raitdog_parameter_identification::SingleModuleIdentificationRunner runner(
+      config, std::make_unique<FailingFeedbackMotor>(calls, false));
+  EXPECT_NE(runner.run(), 0);
   EXPECT_EQ(calls->disables, 1);
   EXPECT_EQ(calls->closes, 1);
   std::filesystem::remove_all(directory);

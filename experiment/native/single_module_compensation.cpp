@@ -577,8 +577,8 @@ int CompensationTestRunner::run() {
         bus->sendMitCommand(safe_command);
         std::this_thread::sleep_for(10ms);
       }
-      bus->disable();
     }
+    bus->disable();
     bus->close();
     csv.flush();
     const auto discontinuous_feedback =

@@ -6,6 +6,7 @@ namespace jointsysid {
 
 class ChannelLock {
  public:
+  // On Windows, acquire and release must run on the same thread.
   ChannelLock() = default;
   ChannelLock(const ChannelLock&) = delete;
   ChannelLock& operator=(const ChannelLock&) = delete;
@@ -16,6 +17,7 @@ class ChannelLock {
  private:
 #ifdef _WIN32
   void* handle_{nullptr};
+  std::string name_;
 #else
   int fd_{-1};
 #endif

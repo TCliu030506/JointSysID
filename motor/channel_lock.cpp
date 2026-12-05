@@ -7,6 +7,8 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#include <mutex>
+#include <unordered_set>
 #else
 #include <cerrno>
 #include <cstring>
@@ -16,6 +18,13 @@
 #endif
 
 namespace jointsysid {
+
+#ifdef _WIN32
+namespace {
+std::mutex process_locks_mutex;
+std::unordered_set<std::string> process_locks;
+}
+#endif
 
 ChannelLock::~ChannelLock() { release(); }
 
@@ -27,17 +36,26 @@ bool ChannelLock::acquire(const std::string& backend, const std::string& channel
     if (!std::isalnum(static_cast<unsigned char>(character))) character = '_';
   }
 #ifdef _WIN32
-  HANDLE handle = CreateSemaphoreA(nullptr, 1, 1, ("Local\\" + name).c_str());
+  std::lock_guard<std::mutex> guard(process_locks_mutex);
+  if (process_locks.count(name) != 0) {
+    error = "channel is already locked in this process: " + backend + "/" + channel;
+    return false;
+  }
+  HANDLE handle = CreateMutexA(nullptr, FALSE, ("Local\\" + name).c_str());
   if (!handle) {
     error = "cannot create channel lock " + name + ": " + std::to_string(GetLastError());
     return false;
   }
-  if (WaitForSingleObject(handle, 0) != WAIT_OBJECT_0) {
-    error = "channel is locked: " + backend + "/" + channel;
+  const DWORD result = WaitForSingleObject(handle, 0);
+  if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) {
+    error = "cannot lock channel " + backend + "/" + channel;
+    if (result == WAIT_FAILED) error += ": " + std::to_string(GetLastError());
     CloseHandle(handle);
     return false;
   }
   handle_ = handle;
+  name_ = name;
+  process_locks.insert(name);
 #else
   const auto path = std::filesystem::temp_directory_path() / (name + ".lock");
   fd_ = ::open(path.c_str(), O_CREAT | O_RDWR, 0666);
@@ -58,9 +76,12 @@ bool ChannelLock::acquire(const std::string& backend, const std::string& channel
 void ChannelLock::release() noexcept {
 #ifdef _WIN32
   if (handle_) {
-    ReleaseSemaphore(static_cast<HANDLE>(handle_), 1, nullptr);
+    std::lock_guard<std::mutex> guard(process_locks_mutex);
+    ReleaseMutex(static_cast<HANDLE>(handle_));
     CloseHandle(static_cast<HANDLE>(handle_));
+    process_locks.erase(name_);
     handle_ = nullptr;
+    name_.clear();
   }
 #else
   if (fd_ >= 0) {
