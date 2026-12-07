@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include <motor_control/motor_bus.hpp>
 
@@ -38,6 +39,8 @@ class IMotor {
 };
 
 std::unique_ptr<IMotor> makeJmcuMotor(MotorConnection config);
+std::pair<std::unique_ptr<IMotor>, std::unique_ptr<IMotor>> makeJmcuMotorPair(
+    MotorConnection first, MotorConnection second);
 motor_control::MotorConfig makeMotorConfig(const MotorConnection& config);
 motor_control::CanConfig makeCanConfig(const MotorConnection& config);
 

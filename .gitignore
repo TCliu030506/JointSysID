@@ -11,3 +11,8 @@ imgui.ini
 /src/tools/raitdog_parameter_identification/data/**
 !/src/tools/raitdog_parameter_identification/data/**/
 !/src/tools/raitdog_parameter_identification/data/**/.gitkeep
+
+.vscode/
+
+/src/data/*
+!/src/data/.gitkeep

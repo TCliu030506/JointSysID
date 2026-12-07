@@ -12,16 +12,12 @@
 using raitdog_parameter_identification::CompensationTestConfig;
 using raitdog_parameter_identification::CompensationTestRunner;
 
-TEST(SingleModuleCompensation, GeneratesSinusoidalPositionTrajectory) {
+TEST(SingleModuleCompensation, GeneratesSinusoidalTorqueReferenceImmediately) {
   CompensationTestConfig config;
-  config.position_amplitude_rad = 0.2;
+  config.torque_amplitude_nm = 0.2;
   config.excitation_frequency_hz = 0.5;
-  config.settle_time_s = 0.0;
-
-  const auto trajectory = CompensationTestRunner::trajectory(config, 0.5, 0.0);
-  EXPECT_NEAR(trajectory.position_rad, 0.2, 1e-12);
-  EXPECT_NEAR(trajectory.velocity_rad_s, 0.0, 1e-12);
-  EXPECT_NEAR(trajectory.acceleration_rad_s2, -0.2 * std::pow(2.0 * M_PI * 0.5, 2), 1e-12);
+  EXPECT_NEAR(CompensationTestRunner::targetTorque(config, 0.0), 0.0, 1e-12);
+  EXPECT_NEAR(CompensationTestRunner::targetTorque(config, 0.5), 0.2, 1e-12);
 }
 
 TEST(SingleModuleCompensation, ComputesModelFeedforwardTorque) {
@@ -54,6 +50,20 @@ TEST(SingleModuleCompensation, RejectsInvalidModelParameters) {
   EXPECT_NE(error.find("inertia"), std::string::npos);
 }
 
+TEST(SingleModuleCompensation, RejectsObsoleteHoldConfiguration) {
+  const auto path = std::filesystem::temp_directory_path() / "jointsysid_old_compensation_hold.yaml";
+  { std::ofstream stream(path); stream << "settle_time_s: 2.0\n"; }
+  char program[] = "compensation";
+  char option[] = "--config";
+  std::string filename = path.string();
+  char* argv[] = {program, option, filename.data()};
+  CompensationTestConfig config;
+  std::string error;
+  EXPECT_FALSE(CompensationTestRunner::parseArguments(3, argv, config, error));
+  EXPECT_NE(error.find("settle_time_s is no longer supported"), std::string::npos);
+  std::filesystem::remove(path);
+}
+
 TEST(SingleModuleCompensation, LoadsYamlAndAllowsCommandLineOverride) {
   const auto path = std::filesystem::temp_directory_path() /
                     "raitdog_compensation_config_test.yaml";
@@ -65,7 +75,7 @@ TEST(SingleModuleCompensation, LoadsYamlAndAllowsCommandLineOverride) {
            << "coulomb_friction_nm: 3.17\n"
            << "viscous_damping_nms_rad: 2.34\n"
            << "equivalent_inertia_kgm2: 0.122\n"
-           << "kp: 8.0\n"
+           << "torque_amplitude_nm: 0.4\n"
            << "feedback_continuity_enabled: false\n"
            << "compensation_enabled: true\n";
   }
@@ -73,8 +83,8 @@ TEST(SingleModuleCompensation, LoadsYamlAndAllowsCommandLineOverride) {
   char program[] = "single_module_compensation_test";
   char config[] = "--config";
   std::string config_path = path.string();
-  char kp[] = "--kp";
-  char kp_value[] = "10.0";
+  char kp[] = "--amplitude";
+  char kp_value[] = "0.5";
   char continuity[] = "--feedback-continuity";
   char* argv[] = {program, config, config_path.data(), kp, kp_value, continuity};
   CompensationTestConfig parsed;
@@ -87,25 +97,10 @@ TEST(SingleModuleCompensation, LoadsYamlAndAllowsCommandLineOverride) {
   EXPECT_NEAR(parsed.coulomb_friction_nm, 3.17, 1e-12);
   EXPECT_NEAR(parsed.viscous_damping_nms_rad, 2.34, 1e-12);
   EXPECT_NEAR(parsed.equivalent_inertia_kgm2, 0.122, 1e-12);
-  EXPECT_NEAR(parsed.kp, 10.0, 1e-12);
+  EXPECT_NEAR(parsed.torque_amplitude_nm, 0.5, 1e-12);
   EXPECT_TRUE(parsed.feedback_continuity_enabled);
 
   std::filesystem::remove(path);
-}
-
-TEST(SingleModuleCompensation, SummarizesTrackingErrors) {
-  const std::vector<raitdog_parameter_identification::TrackingSample> samples{
-      {1.0, 0.5, 2.0, 1.0},
-      {1.0, 1.5, 2.0, 1.0},
-  };
-
-  const auto metrics = CompensationTestRunner::summarizeTracking(samples);
-  EXPECT_EQ(metrics.sample_count, 2U);
-  EXPECT_NEAR(metrics.position_error_rms_rad, 0.5, 1e-12);
-  EXPECT_NEAR(metrics.position_error_mean_abs_rad, 0.5, 1e-12);
-  EXPECT_NEAR(metrics.position_error_max_abs_rad, 0.5, 1e-12);
-  EXPECT_NEAR(metrics.velocity_error_rms_rad_s, 1.0, 1e-12);
-  EXPECT_NEAR(metrics.velocity_error_max_abs_rad_s, 1.0, 1e-12);
 }
 
 TEST(SingleModuleCompensation, CommandLineEnablesCompensation) {

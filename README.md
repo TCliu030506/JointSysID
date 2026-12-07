@@ -2,7 +2,7 @@
 
 JointSysID 是单关节模组台架工具，覆盖 JMCU 电机采集、最小二乘辨识、数据分析和摩擦前馈补偿对照。辨识核心以记录文件为输入，可在没有电机和 CAN 驱动的电脑上运行。
 
-`experiment/` 提供命令、实验流程和示例配置，`identification/` 提供独立的数值拟合，`motor/` 实现电机接口和 JMCU 适配，`data/` 保存本地实验结果。当前 JMCU 后端支持 Ubuntu SocketCAN 和 Windows Kvaser CANlib，其他电机可实现 [单电机接口](motor/motor.hpp)。
+`src/experiment/` 提供命令、实验流程和示例配置，`src/identification/` 提供独立的数值拟合，`src/motor/` 实现电机接口和 JMCU 适配，`src/data/` 保存本地实验结果。当前 JMCU 后端支持 Ubuntu SocketCAN 和 Windows Kvaser CANlib，其他电机可实现 [单电机接口](src/motor/motor.hpp)。
 
 ## 安装与编译
 
@@ -30,51 +30,89 @@ Kvaser 的库文件名和路径以安装的 SDK 为准。只做离线拟合或�
 
 ## 实验流程
 
-命令在仓库根目录执行。先复制 `experiment/config/jmcu_collect.yaml` 和 `jmcu_compensation.yaml`，按实际模组填写 `backend`、`interface` 或 `channel`、节点和 CAN ID、激励、限幅及增益。Windows 选择 `backend: kvaser` 并填写 Kvaser 通道号。示例参数来自既有实验，需按自己的电机和台架重新确认。
+命令在仓库根目录执行，按数据采集、离线辨识、补偿对照测试的顺序进行。以下示例使用相同的 `run_01` 关联三个阶段的数据。
+
+### 1. 采集数据
+
+先复制 `src/experiment/config/jmcu_collect.yaml`，按实际模组填写 `backend`、`interface` 或 `channel`、节点和 CAN ID、激励、限幅及增益。Windows 选择 `backend: kvaser` 并填写 Kvaser 通道号。示例参数来自既有实验，需按自己的电机和台架重新确认。以下命令中的配置路径应替换为调整后的文件路径。
+
+采集配置使用同一 CAN 通道控制被测电机和对拖电机：
+
+- 被测电机使用 MIT 前馈力矩控制，`Kp` 和 `Kd` 均为零；力矩是单频正弦信号，频率和幅值由 `excitation_frequencies_hz`、`excitation_amplitudes_nm` 指定，每项各填一个值。
+- 对拖电机使用 MIT 速度闭环：`Kp = 0`，`Kd = drag_kd`，目标速度是 `drag_frequencies_hz` 和 `drag_amplitudes_rad_s` 指定的多频正弦之和。令速度误差为 `e = 目标速度 - 实际速度`，MIT 的速度项提供 `drag_kd * e`，前馈力矩提供 `drag_ki * ∫e dt + drag_error_derivative_gain * de/dt`。微分经过一阶滤波，积分力矩限幅由 `drag_integral_limit_nm` 设置。
+
+示例中对拖电机的节点及 CAN ID 只是占位值，速度激励数组为空、增益和限值为零；必须根据实际设备填写后才能通过预检。`drag_kd`、积分限幅、速度、力矩和温度限值必须为正，`drag_ki` 和微分增益可以为零。两台电机的节点和收发 ID 必须互不冲突。对拖速度正方向以其自身编码器方向为准，联轴后的相对正方向需在台架上确认。
 
 上台架前确认模组固定、允许行程、接线和独立急停，停止同一总线上的其他发帧程序。先做不连接设备的预检。
 
 ```bash
-jointsysid collect --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_collect.yaml --dry-run
+jointsysid collect --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_collect.yaml --dry-run
 ```
 
-确认配置和台架条件后，去掉 `--dry-run` 采集。程序记录名义采样时间、实际观察时间、反馈时间、位置、速度和转矩。然后辨识和分析。
+确认配置和台架条件后，运行采集：
 
 ```bash
-jointsysid identify --run-id run_01 --config experiment/config/offline_identification.yaml
+jointsysid collect --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_collect.yaml
+```
+
+采集数据保存在 `src/data/runs/run_01/raw/raw_measurements.csv`。程序记录电机位置、速度、反馈力矩、MIT 指令参数和按采样反馈计算的 MIT 目标力矩。`sensor_torque_nm` 是外置扭矩传感器的记录列：尚未接入传感器时为空，必须先填入对应采样的真实值，才能辨识和分析残差。
+
+辨识采集在收到两台电机的有效反馈并使能后直接进入激励，记录数据中的 `phase` 均为 `excitation`。`duration_s` 是激励采集时长。旧的辨识采集配置如含 `settle_time_s`、`hold_kp` 或 `hold_kd`，需删除这些字段。已有旧数据若含 `hold` 行，辨识前仍需自行筛掉；离线辨识不会按 `phase` 自动筛选。
+
+当前不实现传感器通信。后续接入时，可实现 [TorqueSensor 接口](src/experiment/native/torque_sensor.hpp)，将实例注入采集或补偿测试程序；每次采样调用 `readTorqueNm()`，返回值写入该行，返回 `std::nullopt` 时保持空白。也可以先按采样行一一对应，将传感器值填入 CSV 的 `sensor_torque_nm` 列。禁止把缺失值填成零或把电机反馈力矩当作传感器读数。记录接口本身不增加传感器时间戳，也不保证两路数据严格同步，行对应关系和采样延迟需在台架接入时确认。
+
+### 2. 离线辨识
+
+确认采集文件中的传感器力矩数据完整后，使用离线配置进行辨识，并生成信号图和拟合残差图：
+
+```bash
+jointsysid identify --run-id run_01 --config src/experiment/config/offline_identification.yaml
 jointsysid analyze --run-id run_01
 ```
 
-已有 CSV 可通过 `jointsysid identify --run-id run_01 --config experiment/config/offline_identification.yaml --input /path/to/raw_measurements.csv` 导入。分析同一外部文件时也需给 `analyze` 指定 `--input`。旧 CSV 可读，未知的转矩来源和轴侧会标记为 `unknown`。
+已有 CSV 可通过 `jointsysid identify --run-id run_01 --config src/experiment/config/offline_identification.yaml --input /path/to/raw_measurements.csv` 导入。分析同一外部文件时也需给 `analyze` 指定 `--input`。CSV 必须有完整的目标力矩和传感器力矩列，旧 CSV 缺少这些数据时不能直接按新模型辨识。
 
 默认辨识用普通最小二乘。需要复算原有带非负约束的正则化结果时，在 `identify` 命令后加 `--solver nonnegative`。检查 `valid`、回归矩阵秩、条件数、有效样本和验证误差。参数代表台架上的等效动力学，需要结合实际负载和转矩反馈来源判断，再用于训练。
 
-## 补偿对照
+辨识结果保存在 `src/data/runs/run_01/identification/result.json` 和 `result.yaml`，分析图保存在 `analysis/`。补偿测试默认读取同一次运行的 `result.json`。
 
-确认辨识结果有效后，使用同一个配置及参数文件分别进行 OFF 与 ON 试验。先运行两种模式的预检，确认模型和开关状态。
+### 3. 补偿对照测试
+
+确认辨识结果有效后，复制并按实际台架调整 `src/experiment/config/jmcu_compensation.yaml`，使用同一个配置及参数文件分别进行 OFF 与 ON 试验。命令中的配置路径应替换为调整后的文件路径。补偿程序要求三个辨识参数均为有限的非负值；如果普通最小二乘产生负参数，应先检查数据和模型，不要直接用于补偿。先运行两种模式的预检，确认模型和开关状态。
+
+补偿测试不设初始保持阶段，使能后直接给定低频正弦输出力矩目标，MIT 的 `Kp` 和 `Kd` 为零。OFF 时发送目标力矩；ON 时发送目标力矩与补偿力矩之和。补偿量使用被测电机反馈速度，以及对新反馈速度按接收时间微分并经一阶滤波得到的加速度，首次加速度估计为零。采集频率和滤波时间常数需要结合实际反馈验证。旧补偿配置若含 `settle_time_s`、`position_amplitude_rad`、`kp` 或 `kd`，需改用新的力矩测试配置。
 
 ```bash
-jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_compensation.yaml --mode off --dry-run
-jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_compensation.yaml --mode on --dry-run
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_compensation.yaml --mode off --dry-run
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_compensation.yaml --mode on --dry-run
 ```
 
-确认试验条件后分别去掉 `--dry-run`。两次测试需要保持轨迹、增益、负载和其他配置一致。程序将两次数据写到独立目录并检查配置和参数是否一致。补偿控制使用位置跟踪与辨识参数计算的前馈转矩，试验完成后生成位置和速度跟踪图。
+确认试验条件后，分别执行两次测试：
 
-两次试验完成后运行 `jointsysid analyze --run-id run_01 --overwrite`，在 `analysis/compensation_comparison.json` 查看两次位置误差、速度误差和反馈转矩的均方根值。
+```bash
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_compensation.yaml --mode off
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_compensation.yaml --mode on
+```
+
+两次测试需要保持目标力矩信号、负载和其他配置一致；由台架人员确认对拖电机失能。程序将数据写到独立目录并检查配置和参数是否一致，记录目标力矩、补偿力矩、命令力矩、反馈速度、估计加速度和传感器力矩。传感器未接入时，对应列为空，需要后续按采样行补齐真实传感器数据。
+
+两次试验完成、传感器数据补齐后，运行 `jointsysid analyze --run-id run_01 --overwrite`，查看 `analysis/compensation_comparison.json` 中目标力矩减传感器力矩的均方根、平均绝对误差和最大绝对误差，以及 `analysis/compensation_torque_comparison.png` 对照图。中止的实验不会用于对照。
 
 ## 数据目录
 
-每个 `run-id` 对应 `data/runs/<run-id>/`。采集输出位于 `raw/`，辨识输出位于 `identification/`，分析图位于 `analysis/`，补偿结果位于 `compensation/off/` 和 `compensation/on/`。重复采集或补偿试验使用新运行名，分析图可通过 `analyze --overwrite` 更新。配置快照、原始 CSV 和元数据一起保留。
+每个 `run-id` 对应 `src/data/runs/<run-id>/`。采集输出位于 `raw/`，辨识输出位于 `identification/`，分析图位于 `analysis/`，补偿结果位于 `compensation/off/` 和 `compensation/on/`。重复采集或补偿试验使用新运行名，分析图可通过 `analyze --overwrite` 更新。配置快照、原始 CSV 和元数据一起保留。
 
-辨识模型为 `τ = Fc·sign(v) + B·v + J·a`，加速度由速度经 Savitzky–Golay 滤波微分得到。`Fc`、`B` 和 `J` 依次为库仑摩擦、粘性阻尼和输出轴等效惯量。回归使用名义采样时间，结果同时报告重复反馈时间和最大反馈间隔。
+辨识模型为 `τ_MIT - τ_load = Fc·sign(v) + B·v + J·a`，其中 `τ_MIT = τ_ff + Kp·(q_des - q) + Kd·(v_des - v)`，`τ_load` 为扭矩传感器测得的负载力矩，正方向与电机输出轴一致。采集列 `command_torque_nm` 是前馈项，`torque_nm` 是电机反馈力矩，二者均不等同于传感器力矩。传感器若报告负载对电机的反作用力矩，应先转换符号。`mit_target_torque_nm` 是依据发送指令和读取反馈计算的目标值，不保证等于电机实际产生的力矩：驱动饱和、内部限幅及跟踪误差都会影响辨识。
+
+加速度由速度经 Savitzky–Golay 滤波微分得到。`Fc`、`B` 和 `J` 依次为库仑摩擦、粘性阻尼和传感器与驱动力矩测量截面之间的等效惯量；对拖台传感器安装位置不同，模型包含的部件也不同。回归使用现有名义采样时间，结果同时报告重复反馈时间和最大反馈间隔。底层 NPZ 导入仍接受用户预先计算的拟合目标，使用者必须自行保证其含义为目标力矩减负载力矩。
 
 ## 开发与验证
 
 ```bash
 python -m pip install pytest
-python -m pytest identification/test experiment/test/test_cli.py
+python -m pytest src/identification/test src/experiment/test/test_cli.py
 ```
 
-更换电机时实现 `motor/motor.hpp` 中的 `IMotor`，参考 `motor/jmcu_motor.cpp` 完成连接、MIT 命令、状态读取和停机。命令和状态使用 `motor_control` 类型，单位为弧度、弧度每秒和牛米。辨识只使用文件，电机驱动适配不会改变离线拟合接口。
+更换电机时实现 `src/motor/motor.hpp` 中的 `IMotor`，参考 `src/motor/jmcu_motor.cpp` 完成连接、MIT 命令、状态读取和停机。命令和状态使用 `motor_control` 类型，单位为弧度、弧度每秒和牛米。辨识只使用文件，电机驱动适配不会改变离线拟合接口。
 
 本仓库从原部署工程的单模组工具迁移，协议、控制循环和拟合代码沿用既有实现。许可证见 [LICENSE](LICENSE)。

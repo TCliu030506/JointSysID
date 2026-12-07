@@ -74,6 +74,14 @@ bool loadYamlConfig(const std::filesystem::path& path,
       error = "config file must contain a YAML mapping";
       return false;
     }
+    if (root["settle_time_s"]) {
+      error = "settle_time_s is no longer supported for compensation; remove it from the configuration";
+      return false;
+    }
+    if (root["position_amplitude_rad"] || root["kp"] || root["kd"]) {
+      error = "position trajectory settings are no longer supported; configure torque_amplitude_nm";
+      return false;
+    }
 
     const auto readDouble = [&](const char* key, double& target) {
       const auto node = root[key];
@@ -142,16 +150,14 @@ bool loadYamlConfig(const std::filesystem::path& path,
         !readUint("command_id", config.command_id) ||
         !readUint("feedback_id", config.feedback_id) ||
         !readDouble("sample_rate_hz", config.sample_rate_hz) ||
-        !readDouble("settle_time_s", config.settle_time_s) ||
         !readDouble("duration_s", config.duration_s) ||
-        !readDouble("position_amplitude_rad", config.position_amplitude_rad) ||
+        !readDouble("torque_amplitude_nm", config.torque_amplitude_nm) ||
         !readDouble("excitation_frequency_hz", config.excitation_frequency_hz) ||
-        !readDouble("kp", config.kp) || !readDouble("kd", config.kd) ||
+        !readDouble("acceleration_filter_s", config.acceleration_filter_s) ||
         !readDouble("coulomb_friction_nm", config.coulomb_friction_nm) ||
         !readDouble("viscous_damping_nms_rad", config.viscous_damping_nms_rad) ||
         !readDouble("equivalent_inertia_kgm2", config.equivalent_inertia_kgm2) ||
         !readBool("compensation_enabled", config.compensation_enabled) ||
-        !readBool("plot_enabled", config.plot_enabled) ||
         !readBool("feedback_continuity_enabled", config.feedback_continuity_enabled) ||
         !readDouble("max_position_delta_rad", config.max_position_delta_rad) ||
         !readDouble("max_velocity_rad_s", config.max_velocity_rad_s) ||
@@ -208,18 +214,15 @@ bool writeMetadata(const CompensationTestConfig& config,
          << ",\n  \"initial_position_rad\": " << initial_position_rad
          << ",\n  \"transmit_period_ms\": " << config.transmit_period_ms
          << ",\n  \"sample_rate_hz\": " << config.sample_rate_hz
-         << ",\n  \"settle_time_s\": " << config.settle_time_s
          << ",\n  \"duration_s\": " << config.duration_s
-         << ",\n  \"position_amplitude_rad\": " << config.position_amplitude_rad
+         << ",\n  \"torque_amplitude_nm\": " << config.torque_amplitude_nm
          << ",\n  \"frequency_hz\": " << config.excitation_frequency_hz
-         << ",\n  \"kp\": " << config.kp
-         << ",\n  \"kd\": " << config.kd
+         << ",\n  \"acceleration_filter_s\": " << config.acceleration_filter_s
          << ",\n  \"coulomb_friction_nm\": " << config.coulomb_friction_nm
          << ",\n  \"viscous_damping_nms_rad\": " << config.viscous_damping_nms_rad
          << ",\n  \"equivalent_inertia_kgm2\": " << config.equivalent_inertia_kgm2
          << ",\n  \"compensation_enabled\": "
          << (config.compensation_enabled ? "true" : "false")
-         << ",\n  \"plot_enabled\": " << (config.plot_enabled ? "true" : "false")
          << ",\n  \"max_position_delta_rad\": " << config.max_position_delta_rad
          << ",\n  \"max_velocity_rad_s\": " << config.max_velocity_rad_s
          << ",\n  \"max_torque_nm\": " << config.max_torque_nm
@@ -257,14 +260,12 @@ CAN:
   --feedback-id ID             Feedback CAN ID (default: 0x006)
   --bitrate BPS                CAN bitrate (default: 1000000)
 
-Trajectory and controller:
+Torque reference:
   --sample-rate HZ             Command/logging rate (default: 500)
-  --settle-time SEC            Initial hold time (default: 2)
   --duration SEC               Motion duration (default: 10)
-  --amplitude RAD              Position sine amplitude (default: 0.2)
-  --frequency HZ               Position sine frequency (default: 0.1)
-  --kp VALUE                   Position gain (default: 10)
-  --kd VALUE                   Velocity gain (default: 0.2)
+  --amplitude NM               Desired output torque sine amplitude (default: 0.2)
+  --frequency HZ               Torque sine frequency (default: 0.1)
+  --acceleration-filter SEC    Feedback acceleration filter time constant
 
 Configuration:
   --config FILE                YAML configuration file; CLI values override YAML
@@ -273,8 +274,7 @@ Identified model:
   --friction NM                Coulomb friction f
   --damping NM_S_PER_RAD       Viscous damping b
   --inertia KGM2               Equivalent inertia I
-  --no-compensation            Send zero feedforward torque
-  --no-plot                    Do not generate tracking_position.png and tracking_velocity.png
+  --no-compensation            Send the reference torque without compensation
   --feedback-continuity        Enable feedback position continuity check (default)
   --no-feedback-continuity     Disable feedback position continuity check
 
@@ -305,12 +305,13 @@ bool CompensationTestRunner::validate(const CompensationTestConfig& config,
     error = "command-id and feedback-id must differ";
   else if (config.sample_rate_hz < 100.0)
     error = "sample-rate must be at least 100 Hz";
-  else if (config.settle_time_s < 0.0 || config.duration_s <= 0.0)
-    error = "settle-time must be non-negative and duration must be positive";
-  else if (!(config.position_amplitude_rad > 0.0) || !(config.excitation_frequency_hz > 0.0))
+  else if (!std::isfinite(config.duration_s) || config.duration_s <= 0.0)
+    error = "duration must be finite and positive";
+  else if (!(config.torque_amplitude_nm > 0.0) || !(config.excitation_frequency_hz > 0.0) ||
+           !std::isfinite(config.torque_amplitude_nm) || !std::isfinite(config.excitation_frequency_hz))
     error = "amplitude and frequency must be positive";
-  else if (config.kp < 0.0 || config.kd < 0.0)
-    error = "kp and kd must be non-negative";
+  else if (!(config.acceleration_filter_s > 0.0) || !std::isfinite(config.acceleration_filter_s))
+    error = "acceleration filter must be finite and positive";
   else if (config.coulomb_friction_nm < 0.0)
     error = "friction must be non-negative";
   else if (config.viscous_damping_nms_rad < 0.0)
@@ -367,10 +368,6 @@ bool CompensationTestRunner::parseArguments(int argc, char** argv,
       config.compensation_enabled = false;
       continue;
     }
-    if (option == "--no-plot") {
-      config.plot_enabled = false;
-      continue;
-    }
     if (option == "--feedback-continuity") {
       config.feedback_continuity_enabled = true;
       continue;
@@ -395,18 +392,14 @@ bool CompensationTestRunner::parseArguments(int argc, char** argv,
       if (!parseNumber(value, config.bitrate)) { error = "invalid bitrate"; return false; }
     } else if (option == "--sample-rate") {
       if (!parseNumber(value, config.sample_rate_hz)) { error = "invalid sample-rate"; return false; }
-    } else if (option == "--settle-time") {
-      if (!parseNumber(value, config.settle_time_s)) { error = "invalid settle-time"; return false; }
     } else if (option == "--duration") {
       if (!parseNumber(value, config.duration_s)) { error = "invalid duration"; return false; }
     } else if (option == "--amplitude") {
-      if (!parseNumber(value, config.position_amplitude_rad)) { error = "invalid amplitude"; return false; }
+      if (!parseNumber(value, config.torque_amplitude_nm)) { error = "invalid amplitude"; return false; }
     } else if (option == "--frequency") {
       if (!parseNumber(value, config.excitation_frequency_hz)) { error = "invalid frequency"; return false; }
-    } else if (option == "--kp") {
-      if (!parseNumber(value, config.kp)) { error = "invalid kp"; return false; }
-    } else if (option == "--kd") {
-      if (!parseNumber(value, config.kd)) { error = "invalid kd"; return false; }
+    } else if (option == "--acceleration-filter") {
+      if (!parseNumber(value, config.acceleration_filter_s)) { error = "invalid acceleration-filter"; return false; }
     } else if (option == "--friction") {
       if (!parseNumber(value, config.coulomb_friction_nm)) { error = "invalid friction"; return false; }
     } else if (option == "--damping") {
@@ -431,17 +424,8 @@ bool CompensationTestRunner::parseArguments(int argc, char** argv,
   return validate(config, error);
 }
 
-CompensationTrajectory CompensationTestRunner::trajectory(
-    const CompensationTestConfig& config, double time_s, double initial_position_rad) {
-  if (time_s < config.settle_time_s) {
-    return CompensationTrajectory{initial_position_rad, 0.0, 0.0};
-  }
-  const double omega = 2.0 * kPi * config.excitation_frequency_hz;
-  const double phase = omega * (time_s - config.settle_time_s);
-  return CompensationTrajectory{
-      initial_position_rad + config.position_amplitude_rad * std::sin(phase),
-      config.position_amplitude_rad * omega * std::cos(phase),
-      -config.position_amplitude_rad * omega * omega * std::sin(phase)};
+double CompensationTestRunner::targetTorque(const CompensationTestConfig& config, double time_s) {
+  return config.torque_amplitude_nm * std::sin(2.0 * kPi * config.excitation_frequency_hz * time_s);
 }
 
 double CompensationTestRunner::feedforwardTorque(
@@ -457,38 +441,16 @@ double CompensationTestRunner::feedforwardTorque(
          config.equivalent_inertia_kgm2 * desired_acceleration_rad_s2;
 }
 
-TrackingMetrics CompensationTestRunner::summarizeTracking(
-    const std::vector<TrackingSample>& samples) {
-  TrackingMetrics metrics;
-  metrics.sample_count = samples.size();
-  if (samples.empty()) return metrics;
-
-  double position_squared_sum = 0.0;
-  double position_abs_sum = 0.0;
-  double velocity_squared_sum = 0.0;
-  for (const auto& sample : samples) {
-    const double position_error = sample.target_position_rad - sample.position_rad;
-    const double velocity_error = sample.target_velocity_rad_s - sample.velocity_rad_s;
-    position_squared_sum += position_error * position_error;
-    position_abs_sum += std::abs(position_error);
-    velocity_squared_sum += velocity_error * velocity_error;
-    metrics.position_error_max_abs_rad =
-        std::max(metrics.position_error_max_abs_rad, std::abs(position_error));
-    metrics.velocity_error_max_abs_rad_s =
-        std::max(metrics.velocity_error_max_abs_rad_s, std::abs(velocity_error));
-  }
-  const double count = static_cast<double>(samples.size());
-  metrics.position_error_rms_rad = std::sqrt(position_squared_sum / count);
-  metrics.position_error_mean_abs_rad = position_abs_sum / count;
-  metrics.velocity_error_rms_rad_s = std::sqrt(velocity_squared_sum / count);
-  return metrics;
-}
-
 CompensationTestRunner::CompensationTestRunner(CompensationTestConfig config,
-    std::unique_ptr<jointsysid::IMotor> motor)
-    : config_(std::move(config)), motor_(std::move(motor)) {}
+    std::unique_ptr<jointsysid::IMotor> motor, std::unique_ptr<TorqueSensor> sensor)
+    : config_(std::move(config)), motor_(std::move(motor)), sensor_(std::move(sensor)) {}
 
 int CompensationTestRunner::run() {
+  std::string validation_error;
+  if (!validate(config_, validation_error)) {
+    std::cerr << "invalid compensation configuration: " << validation_error << '\n';
+    return 1;
+  }
   if (config_.dry_run) {
     std::cout << "dry-run: no CAN interface will be opened\n"
               << "  backend=" << (config_.backend.empty() ? "auto" : config_.backend)
@@ -501,9 +463,9 @@ int CompensationTestRunner::run() {
               << " b=" << config_.viscous_damping_nms_rad
               << " I=" << config_.equivalent_inertia_kgm2 << "\n"
               << "  compensation=" << (config_.compensation_enabled ? "on" : "off")
-              << " amplitude=" << config_.position_amplitude_rad
+              << " torque_amplitude_nm=" << config_.torque_amplitude_nm
               << " frequency=" << config_.excitation_frequency_hz
-              << " kp=" << config_.kp << " kd=" << config_.kd
+              << " acceleration_filter_s=" << config_.acceleration_filter_s
               << " feedback_continuity="
               << (config_.feedback_continuity_enabled ? "on" : "off") << '\n';
     return 0;
@@ -523,9 +485,9 @@ int CompensationTestRunner::run() {
     return 1;
   }
   csv << "timestamp_s,feedback_received_timestamp_s,feedback_age_ms,position_rad,"
-         "velocity_rad_s,target_position_rad,target_velocity_rad_s,target_acceleration_rad_s2,"
-         "feedforward_torque_nm,estimated_total_torque_nm,torque_nm,position_error_rad,"
-         "velocity_error_rad_s,motor_temperature_c,mos_temperature_c,actual_state,error_code,"
+         "velocity_rad_s,estimated_acceleration_rad_s2,reference_torque_nm,"
+         "compensation_torque_nm,command_torque_nm,torque_nm,sensor_torque_nm,"
+         "motor_temperature_c,mos_temperature_c,actual_state,error_code,"
          "error_rank,online,valid,phase,sample_observed_timestamp_s\n";
   csv << std::setprecision(17);
 
@@ -570,8 +532,6 @@ int CompensationTestRunner::run() {
     shutdown_done = true;
     motor_control::MotorCommand safe_command{};
     safe_command.position_rad = initial_position;
-    safe_command.kp = config_.kp;
-    safe_command.kd = config_.kd;
     if (enabled) {
       if (status == "completed") for (int index = 0; index < 5; ++index) {
         bus->sendMitCommand(safe_command);
@@ -614,12 +574,8 @@ int CompensationTestRunner::run() {
     return 1;
   }
   initial_position = state->position_rad;
-  const auto initial_trajectory = trajectory(config_, 0.0, initial_position);
   motor_control::MotorCommand initial_command{};
-  initial_command.position_rad = initial_trajectory.position_rad;
-  initial_command.velocity_rad_s = 0.0;
-  initial_command.kp = config_.kp;
-  initial_command.kd = config_.kd;
+  initial_command.position_rad = initial_position;
   if (!bus->sendMitCommand(initial_command) || !bus->enable()) {
     safeShutdown("aborted", "enable command failed");
     std::cerr << "enable command failed: " << bus->lastError() << '\n';
@@ -634,32 +590,18 @@ int CompensationTestRunner::run() {
   const auto start = std::chrono::steady_clock::now();
   auto next_sample = start;
   const auto end = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                  std::chrono::duration<double>(
-                                      config_.settle_time_s + config_.duration_s));
+                                  std::chrono::duration<double>(config_.duration_s));
   std::string stop_reason = "completed";
   bool completed = true;
   std::uint64_t sample_index = 0;
-  std::vector<TrackingSample> tracking_samples;
-  tracking_samples.reserve(static_cast<std::size_t>(config_.duration_s * config_.sample_rate_hz));
+  double previous_velocity = state->velocity_rad_s;
+  auto previous_feedback_time = state->received_at;
+  double acceleration = 0.0;
 
   while (!stop_requested && std::chrono::steady_clock::now() < end) {
     const auto now = std::chrono::steady_clock::now();
     const double timestamp_s = static_cast<double>(sample_index) / config_.sample_rate_hz;
     state = bus->readState();
-    const auto reference = trajectory(config_, timestamp_s, initial_position);
-    const double position_error = reference.position_rad - (state ? state->position_rad : 0.0);
-    const double velocity_error = reference.velocity_rad_s - (state ? state->velocity_rad_s : 0.0);
-    const double feedforward = feedforwardTorque(
-        config_, reference.velocity_rad_s, reference.acceleration_rad_s2);
-    const double estimated_total = feedforward + config_.kp * position_error +
-                                   config_.kd * velocity_error;
-    motor_control::MotorCommand command{};
-    command.position_rad = reference.position_rad;
-    command.velocity_rad_s = reference.velocity_rad_s;
-    command.torque_nm = feedforward;
-    command.kp = config_.kp;
-    command.kd = config_.kd;
-
     const auto health = bus->health();
     if (!health.running || !health.transport_open || health.statistics.transport_errors != 0) {
       completed = false;
@@ -680,12 +622,30 @@ int CompensationTestRunner::run() {
     } else if (std::abs(state->velocity_rad_s) > config_.max_velocity_rad_s) {
       completed = false;
       stop_reason = "velocity safety limit exceeded";
-    } else if (std::abs(estimated_total) > config_.max_torque_nm ||
-               std::abs(state->torque_nm) > config_.max_torque_nm) {
+    } else if (std::abs(state->torque_nm) > config_.max_torque_nm) {
       completed = false;
       stop_reason = "torque safety limit exceeded";
     }
     if (!completed) break;
+    if (state->received_at > previous_feedback_time) {
+      const double dt = std::chrono::duration<double>(state->received_at - previous_feedback_time).count();
+      const double derivative = (state->velocity_rad_s - previous_velocity) / dt;
+      const double alpha = dt / (config_.acceleration_filter_s + dt);
+      acceleration += alpha * (derivative - acceleration);
+      previous_feedback_time = state->received_at;
+      previous_velocity = state->velocity_rad_s;
+    }
+    const double reference = targetTorque(config_, timestamp_s);
+    const double compensation = feedforwardTorque(config_, state->velocity_rad_s, acceleration);
+    const double estimated_total = reference + compensation;
+    if (!std::isfinite(estimated_total) || std::abs(estimated_total) > config_.max_torque_nm) {
+      completed = false;
+      stop_reason = "target torque safety limit exceeded";
+      break;
+    }
+    motor_control::MotorCommand command{};
+    command.position_rad = initial_position;
+    command.torque_nm = estimated_total;
     if (!bus->sendMitCommand(command)) {
       completed = false;
       stop_reason = "command transmission failed";
@@ -702,22 +662,17 @@ int CompensationTestRunner::run() {
     const auto mos_temperature = state->mos_temperature_c
                                     ? std::to_string(*state->mos_temperature_c)
                                     : "";
+    const auto sensor_torque = sensor_ ? sensor_->readTorqueNm() : std::nullopt;
     csv << timestamp_s << ',' << feedback_timestamp_s << ',' << feedback_age_ms << ','
         << state->position_rad << ',' << state->velocity_rad_s << ','
-        << reference.position_rad << ',' << reference.velocity_rad_s << ','
-        << reference.acceleration_rad_s2 << ',' << feedforward << ',' << estimated_total << ','
-        << state->torque_nm << ',' << position_error << ',' << velocity_error << ','
-        << motor_temperature << ',' << mos_temperature << ','
+        << acceleration << ',' << reference << ',' << compensation << ',' << estimated_total << ','
+        << state->torque_nm << ',';
+    if (sensor_torque && std::isfinite(*sensor_torque)) csv << *sensor_torque;
+    csv << ',' << motor_temperature << ',' << mos_temperature << ','
         << static_cast<int>(state->actual_state) << ',' << static_cast<int>(state->error_code)
         << ',' << static_cast<int>(state->error_rank) << ',' << state->online << ','
-        << state->valid << ',' << (timestamp_s < config_.settle_time_s ? "hold" : "trajectory")
+        << state->valid << ',' << "trajectory"
         << ',' << std::chrono::duration<double>(now - start).count() << '\n';
-    if (timestamp_s >= config_.settle_time_s) {
-      tracking_samples.push_back(TrackingSample{
-          reference.position_rad, state->position_rad,
-          reference.velocity_rad_s, state->velocity_rad_s});
-    }
-
     if (!csv) {
       completed = false;
       stop_reason = "data recording failed";
@@ -741,14 +696,7 @@ int CompensationTestRunner::run() {
       bus->statistics().discontinuous_feedback;
   std::cout << "rejected discontinuous feedback frames: "
             << discontinuous_feedback << '\n';
-  const auto metrics = summarizeTracking(tracking_samples);
-  std::cout << std::fixed << std::setprecision(6)
-            << "tracking summary: samples=" << metrics.sample_count << '\n'
-            << "  position error RMS: " << metrics.position_error_rms_rad << " rad\n"
-            << "  position error mean abs: " << metrics.position_error_mean_abs_rad << " rad\n"
-            << "  position error max abs: " << metrics.position_error_max_abs_rad << " rad\n"
-            << "  velocity error RMS: " << metrics.velocity_error_rms_rad_s << " rad/s\n"
-            << "  velocity error max abs: " << metrics.velocity_error_max_abs_rad_s << " rad/s\n";
+  std::cout << "recorded samples: " << sample_index << '\n';
   if (!metadata_ok) {
     std::cerr << "failed to write final metadata\n";
     return 1;

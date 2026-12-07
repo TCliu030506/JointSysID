@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("collect", "identify", "analyze", "compensate"):
         sub = subparsers.add_parser(name)
         sub.add_argument("--run-id", required=True)
-        sub.add_argument("--data-dir", type=Path, default=Path("data/runs"))
+        sub.add_argument("--data-dir", type=Path, default=Path("src/data/runs"))
         sub.add_argument("--config", type=Path)
         if name in ("collect", "compensate"):
             sub.add_argument("--native-bin-dir", type=Path, required=True)
@@ -128,20 +128,12 @@ def main(argv: list[str] | None = None) -> int:
             for key, value in zip(("--friction", "--damping", "--inertia"), values):
                 command.extend((key, str(value)))
             command.append("--enable-compensation" if args.mode == "on" else "--no-compensation")
-            command.append("--no-plot")
         if args.dry_run:
             command.append("--dry-run")
         result = run_native(command)
         if snapshot is not None and output.is_dir():
             with (output / "experiment_config.json").open("w", encoding="utf-8") as stream:
                 json.dump(snapshot, stream, ensure_ascii=False, indent=2)
-        if result == 0 and not args.dry_run and args.command == "compensate":
-            from plot_compensation_result import main as plot_compensation
-            plot_compensation([
-                "--input", str(output / "compensation_measurements.csv"),
-                "--output", str(output / "tracking_position.png"),
-                "--velocity-output", str(output / "tracking_velocity.png"),
-            ])
         return result
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
         print(f"jointsysid: {exc}", file=sys.stderr)

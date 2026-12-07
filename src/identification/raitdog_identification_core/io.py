@@ -177,7 +177,9 @@ def load_csv(
     Map ``timestamp_s`` to one column and map velocity/torque fields to either
     one column or an equally sized sequence of joint columns.
     """
-    required = ("timestamp_s", "velocity_rad_s", "torque_nm")
+    differential = "mit_target_torque_nm" in column_map or "sensor_torque_nm" in column_map
+    required = (("timestamp_s", "velocity_rad_s", "mit_target_torque_nm", "sensor_torque_nm")
+                if differential else ("timestamp_s", "velocity_rad_s", "torque_nm"))
     missing_map = [name for name in required if name not in column_map]
     if missing_map:
         raise ValueError(f"missing column mappings: {', '.join(missing_map)}")
@@ -199,13 +201,17 @@ def load_csv(
         return columns
 
     velocity_columns = columns_for("velocity_rad_s")
-    torque_columns = columns_for("torque_nm")
+    torque_columns = columns_for("mit_target_torque_nm" if differential else "torque_nm")
+    sensor_columns = columns_for("sensor_torque_nm") if differential else []
     if len(velocity_columns) != len(torque_columns):
         raise ValueError("velocity_rad_s and torque_nm mappings must have the same column count")
+    if differential and len(sensor_columns) != len(torque_columns):
+        raise ValueError("sensor and target torque mappings must have the same column count")
     for field, columns in (
         ("timestamp_s", [timestamp_column]),
         ("velocity_rad_s", velocity_columns),
         ("torque_nm", torque_columns),
+        ("sensor_torque_nm", sensor_columns),
     ):
         for column in columns:
             if column not in available:
@@ -214,8 +220,13 @@ def load_csv(
         timestamp = [float(row[timestamp_column]) for row in rows]
         velocity = [[float(row[column]) for column in velocity_columns] for row in rows]
         torque = [[float(row[column]) for column in torque_columns] for row in rows]
+        if differential:
+            sensor = [[float(row[column]) for column in sensor_columns] for row in rows]
+            if not np.isfinite(sensor).all() or not np.isfinite(torque).all():
+                raise ValueError("target and sensor torque values must be finite")
+            torque = np.asarray(torque) - np.asarray(sensor)
     except (TypeError, ValueError) as exc:
-        raise ValueError("CSV mapped columns must contain numeric values") from exc
+        raise ValueError("CSV mapped columns must contain finite numeric values; sensor torque cannot be empty") from exc
     return _dataset(timestamp, velocity, torque)
 
 

@@ -16,6 +16,6 @@ packages = ["experiment", "raitdog_identification_core"]
 py-modules = ["identify_from_file", "plot_compensation_result"]
 
 [tool.setuptools.package-dir]
-experiment = "experiment"
-raitdog_identification_core = "identification/raitdog_identification_core"
-"" = "experiment"
+experiment = "src/experiment"
+raitdog_identification_core = "src/identification/raitdog_identification_core"
+"" = "src/experiment"

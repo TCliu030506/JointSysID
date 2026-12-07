@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include "motor.hpp"
+#include "torque_sensor.hpp"
 #include <string>
 #include <vector>
 
@@ -22,13 +24,25 @@ struct SingleModuleConfig {
   std::uint32_t feedback_id{0x006};
 
   double sample_rate_hz{500.0};
-  double settle_time_s{1.0};
   double excitation_duration_s{10.0};
   std::vector<double> excitation_frequencies_hz{0.5};
   std::vector<double> excitation_amplitudes_nm{0.2};
 
-  double hold_kp{2.0};
-  double hold_kd{0.1};
+  bool drag_enabled{false};
+  std::uint8_t drag_node{3};
+  std::uint32_t drag_command_id{3};
+  std::uint32_t drag_feedback_id{7};
+  std::vector<double> drag_frequencies_hz;
+  std::vector<double> drag_amplitudes_rad_s;
+  double drag_kd{0.0}; // MIT velocity error gain
+  double drag_ki{0.0};
+  double drag_error_derivative_gain{0.0};
+  double drag_derivative_filter_s{0.02};
+  double drag_integral_limit_nm{0.0};
+  double drag_max_torque_nm{0.0};
+  double drag_max_velocity_rad_s{0.0};
+  double drag_max_temperature_c{0.0};
+
   double excitation_kp{0.0};
   double excitation_kd{0.0};
 
@@ -52,14 +66,17 @@ class SingleModuleIdentificationRunner {
   static std::string usage();
   static bool validate(const SingleModuleConfig &config, std::string &error);
   static double multisineTorque(const SingleModuleConfig &config, double time_s);
-  static double excitationTorque(const SingleModuleConfig &config, double time_s);
 
-  explicit SingleModuleIdentificationRunner(SingleModuleConfig config, std::unique_ptr<jointsysid::IMotor> motor = nullptr);
+  explicit SingleModuleIdentificationRunner(SingleModuleConfig config, std::unique_ptr<jointsysid::IMotor> motor = nullptr,
+                                            std::unique_ptr<TorqueSensor> sensor = nullptr,
+                                            std::unique_ptr<jointsysid::IMotor> drag_motor = nullptr);
   int run();
 
  private:
   SingleModuleConfig config_;
   std::unique_ptr<jointsysid::IMotor> motor_;
+  std::unique_ptr<TorqueSensor> sensor_;
+  std::unique_ptr<jointsysid::IMotor> drag_motor_;
 };
 
 }  // namespace raitdog_parameter_identification

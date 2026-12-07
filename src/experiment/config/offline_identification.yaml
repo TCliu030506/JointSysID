@@ -9,4 +9,5 @@ validation_fraction: 0.2
 csv_column_map:
   timestamp_s: timestamp_s
   velocity_rad_s: velocity_rad_s
-  torque_nm: torque_nm
+  mit_target_torque_nm: mit_target_torque_nm
+  sensor_torque_nm: sensor_torque_nm

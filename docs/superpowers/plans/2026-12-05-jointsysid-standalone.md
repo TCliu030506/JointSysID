@@ -22,12 +22,12 @@
 
 | 当前文件或目录 | 最终落点 | 改动 |
 | --- | --- | --- |
-| `src/libraries/motor_control/` | `motor/jmcu/` | 保留协议、会话、总线、传输后端和测试。 |
-| `src/tools/raitdog_parameter_identification/src/single_module_*` | `experiment/native/` | 保留循环和原 CLI 参数，接入同一个单电机接口。 |
-| `src/tools/raitdog_parameter_identification/raitdog_identification_core/` | `identification/raitdog_identification_core/` | 保留导入名及数据格式，加入普通最小二乘选项。 |
-| 原辨识和补偿绘图脚本 | `experiment/identify_from_file.py`、`experiment/plot_compensation_result.py` | 将现有入口改为可从 Python 调用，复用文件读写和绘图。 |
-| 原单模组 YAML、测试 | `experiment/config/`、`experiment/test/`、`identification/test/` | 保留测试覆盖，使用跨平台临时路径。 |
-| 新文件 | `CMakeLists.txt`、`pyproject.toml`、`experiment/cli.py`、`motor/{motor.hpp,jmcu_motor.cpp,channel_lock.hpp,channel_lock.cpp}` | 根构建、安装入口和设备边界。 |
+| `src/libraries/motor_control/` | `src/motor/jmcu/` | 保留协议、会话、总线、传输后端和测试。 |
+| `src/tools/raitdog_parameter_identification/src/single_module_*` | `src/experiment/native/` | 保留循环和原 CLI 参数，接入同一个单电机接口。 |
+| `src/tools/raitdog_parameter_identification/raitdog_identification_core/` | `src/identification/raitdog_identification_core/` | 保留导入名及数据格式，加入普通最小二乘选项。 |
+| 原辨识和补偿绘图脚本 | `src/experiment/identify_from_file.py`、`src/experiment/plot_compensation_result.py` | 将现有入口改为可从 Python 调用，复用文件读写和绘图。 |
+| 原单模组 YAML、测试 | `src/experiment/config/`、`src/experiment/test/`、`src/identification/test/` | 保留测试覆盖，使用跨平台临时路径。 |
+| 新文件 | `CMakeLists.txt`、`pyproject.toml`、`src/experiment/cli.py`、`src/motor/{motor.hpp,jmcu_motor.cpp,channel_lock.hpp,channel_lock.cpp}` | 根构建、安装入口和设备边界。 |
 
 迁移顺序以可验证为先。前四个任务可让新入口暂时引用旧目录，第五个任务用 `git mv` 收口并更新引用，避免长期保留两套实现。
 
@@ -60,7 +60,7 @@
 
 ## 任务 2　复用 JMCU 通信并提取单电机接口
 
-**新增**　`motor/motor.hpp`、`motor/jmcu_motor.cpp`、`motor/channel_lock.hpp`、`motor/channel_lock.cpp` 和对应测试。底层继续使用现有 `motor_control`。
+**新增**　`src/motor/motor.hpp`、`src/motor/jmcu_motor.cpp`、`src/motor/channel_lock.hpp`、`src/motor/channel_lock.cpp` 和对应测试。底层继续使用现有 `motor_control`。
 
 **接口**　`IMotor` 提供 `connect()`、`enable()`、`sendMitCommand(const MotorCommand&)`、`readState() const`、`disable()`、`close() noexcept`、`health() const` 和 `lastError() const`。命令、状态和健康字段复用现有 C++ 值类型。读取状态返回 `std::optional<MotorState>`，上层不用传 CAN ID。实际工厂接收一个节点的配置，适配内部持有 `MotorBus` 和节点号。供测试的 runner 构造参数接收 `std::unique_ptr<IMotor>`。
 
@@ -92,22 +92,22 @@ Windows 使用同一根 CMake 入口。配置时设 `MOTOR_CONTROL_ENABLE_SOCKET
 
 ## 任务 4　接通统一命令与补偿数据
 
-**新增**　`experiment/cli.py`、`experiment/test/test_cli.py`。根包提供 `jointsysid = experiment.cli:main`。统一命令接收绝对或相对路径，路径基准为调用目录。使用 `--native-bin-dir` 显式指定原生程序位置并按平台使用可执行文件名。离线命令无需指定原生目录。
+**新增**　`src/experiment/cli.py`、`src/experiment/test/test_cli.py`。根包提供 `jointsysid = experiment.cli:main`。统一命令接收绝对或相对路径，路径基准为调用目录。使用 `--native-bin-dir` 显式指定原生程序位置并按平台使用可执行文件名。离线命令无需指定原生目录。
 
 - [ ] 用假子进程添加四个命令的参数、目录和返回码测试，覆盖包含空格或中文的路径、旧结果导入、多关节结果未选择关节、结果无效或参数非有限数、已有结果目录被拒绝。
 - [ ] 实现命令转发。采集、补偿用参数数组启动原生程序并保留退出码。Ctrl+C 请求原生程序走既有停机路径，待其退出再完成 CLI。分析复用现有 Matplotlib 绘图和报告数据，输入已有结果可重画，补偿图从相应 CSV 生成。
 - [ ] 实现补偿的结果到参数转换。用 `joints.<name>.parameters` 读取 `coulomb_friction_nm`、`viscous_damping_nms_rad`、`equivalent_inertia_kgm2`，传给原生程序的 `--friction`、`--damping`、`--inertia`。单关节默认选唯一结果，多关节需 `--joint`。验收 ON/OFF 时要求同一结果文件、相同配置；OFF 传 `--no-compensation`，ON 显式覆盖配置中可能为 false 的补偿开关。可在原生参数解析加入 `--enable-compensation`，以命令行显式覆盖 YAML。
-- [ ] `data/runs/<run_id>/` 下分别写 `raw/`、`identification/`、`analysis/` 和 `compensation/<on|off>/`。传给旧工具的子目录在启动前保持不存在，由原生程序创建，避免触发已有目录保护。相同运行 ID 可追加其他阶段，重复执行同一阶段返回明确提示。绘图发生在运动程序退出之后。
+- [ ] `src/data/runs/<run_id>/` 下分别写 `raw/`、`identification/`、`analysis/` 和 `compensation/<on|off>/`。传给旧工具的子目录在启动前保持不存在，由原生程序创建，避免触发已有目录保护。相同运行 ID 可追加其他阶段，重复执行同一阶段返回明确提示。绘图发生在运动程序退出之后。
 - [ ] 运行命令测试，并从根安装后的 CLI 验证离线拟合、重画以及两个原生程序的预检。提交 CLI、数据路由与命令测试。
 
 作为使用和验收的目标接口，从仓库根目录执行：
 
 ```bash
-jointsysid collect --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_collect.yaml --dry-run
-jointsysid identify --run-id run_01 --config experiment/config/offline_identification.yaml
+jointsysid collect --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_collect.yaml --dry-run
+jointsysid identify --run-id run_01 --config src/experiment/config/offline_identification.yaml
 jointsysid analyze --run-id run_01
-jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_compensation.yaml --mode off --dry-run
-jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config experiment/config/jmcu_compensation.yaml --mode on --dry-run
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_compensation.yaml --mode off --dry-run
+jointsysid compensate --native-bin-dir build/installed/bin --run-id run_01 --config src/experiment/config/jmcu_compensation.yaml --mode on --dry-run
 ```
 
 默认输入分别为该运行下的 `raw/raw_measurements.csv` 与 `identification/result.json`。提供 `--input` 导入外部采集 CSV，提供 `--parameters` 使用其他运行的结果。`--mode off` 与 `--mode on` 均可使用同一份已确认参数。采集预检不会生成真实 CSV，离线命令使用实测或合成数据验收。

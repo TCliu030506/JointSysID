@@ -136,6 +136,8 @@ def _load_dataset(args: argparse.Namespace, config_data: dict[str, object]) -> I
         column_map = config_data.get("csv_column_map")
         if not isinstance(column_map, dict):
             raise ValueError("CSV input requires config.csv_column_map")
+        if not {"mit_target_torque_nm", "sensor_torque_nm"} <= column_map.keys():
+            raise ValueError("CSV identification requires MIT target and sensor torque mappings")
         return load_csv(args.input, column_map)
     raise ValueError("input format must be NPZ or CSV; use --format to select it explicitly")
 
@@ -244,6 +246,10 @@ def main(argv: list[str] | None = None) -> int:
         }
     )
     result.metadata.update(_input_metadata(args.input))
+    result.metadata["fitting_torque_definition"] = (
+        "mit_target_torque_nm - sensor_torque_nm" if (args.format == "csv" or
+            (args.format == "auto" and args.input.suffix.lower() == ".csv"))
+        else "precomputed target supplied in NPZ; meaning determined by the input")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     save_result_yaml(result, args.output_dir / "result.yaml")
     save_result_json(result, args.output_dir / "result.json")

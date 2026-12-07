@@ -116,10 +116,108 @@ class JmcuMotor final : public IMotor {
   std::string error_;
 };
 
+// Both handles share one transport, one channel lock and one bus worker.
+struct SharedPairBus {
+  MotorConnection first;
+  MotorConnection second;
+  ChannelLock lock;
+  std::unique_ptr<motor_control::MotorBus> bus;
+  std::string error;
+  unsigned connected{0};
+  motor_control::MotorBusStatistics last_statistics{};
+
+  bool open() {
+    if (bus) return true;
+    std::string backend = first.backend;
+    if (backend.empty()) {
+#ifdef _WIN32
+      backend = "kvaser";
+#else
+      backend = "socketcan";
+#endif
+    }
+    const std::string channel = backend == "kvaser" ? std::to_string(first.channel) : first.interface_name;
+    if (!lock.acquire(backend, channel, error)) return false;
+    std::unique_ptr<motor_control::ICanTransport> transport;
+#ifdef JOINTSYSID_SOCKETCAN
+    if (backend == "socketcan") transport = motor_control::makeSocketCanTransport();
+#endif
+#ifdef JOINTSYSID_KVASER
+    if (backend == "kvaser") transport = motor_control::makeKvaserTransport();
+#endif
+    if (!transport) { error = "unsupported CAN backend: " + backend; lock.release(); return false; }
+    auto candidate = std::make_unique<motor_control::MotorBus>(std::move(transport));
+    if (!candidate->addMotor(makeMotorConfig(first)) || !candidate->addMotor(makeMotorConfig(second))) {
+      error = "failed to register both motors; check node and CAN IDs";
+      lock.release();
+      return false;
+    }
+    if (candidate->open(makeCanConfig(first)) != motor_control::CanIoStatus::ok) {
+      error = candidate->lastError();
+      candidate->close();
+      lock.release();
+      return false;
+    }
+    bus = std::move(candidate);
+    return true;
+  }
+};
+
+class SharedJmcuMotor final : public IMotor {
+ public:
+  SharedJmcuMotor(std::shared_ptr<SharedPairBus> pair, std::uint8_t node)
+      : pair_(std::move(pair)), node_(node) {}
+  ~SharedJmcuMotor() override { close(); }
+  bool connect() override {
+    if (connected_ || !pair_->open()) return false;
+    connected_ = true;
+    ++pair_->connected;
+    return true;
+  }
+  bool enable() override { return connected_ && pair_->bus->enable(node_); }
+  bool sendMitCommand(const motor_control::MotorCommand& command) override {
+    return connected_ && pair_->bus->setCommand(node_, command);
+  }
+  std::optional<motor_control::MotorState> readState() const override {
+    return connected_ ? pair_->bus->getState(node_) : std::nullopt;
+  }
+  bool disable() override { return connected_ && pair_->bus->disable(node_); }
+  void close() noexcept override {
+    if (!connected_) return;
+    connected_ = false;
+    if (--pair_->connected == 0) {
+      pair_->bus->close();
+      pair_->last_statistics = pair_->bus->statistics();
+      pair_->bus.reset();
+      pair_->lock.release();
+    }
+  }
+  motor_control::MotorBusHealth health() const noexcept override {
+    return connected_ ? pair_->bus->health() : motor_control::MotorBusHealth{};
+  }
+  motor_control::MotorBusStatistics statistics() const noexcept override {
+    return pair_->bus ? pair_->bus->statistics() : pair_->last_statistics;
+  }
+  std::string lastError() const override { return pair_->bus ? pair_->bus->lastError() : pair_->error; }
+ private:
+  std::shared_ptr<SharedPairBus> pair_;
+  std::uint8_t node_;
+  bool connected_{false};
+};
+
 }  // namespace
 
 std::unique_ptr<IMotor> makeJmcuMotor(MotorConnection config) {
   return std::make_unique<JmcuMotor>(std::move(config));
+}
+
+std::pair<std::unique_ptr<IMotor>, std::unique_ptr<IMotor>> makeJmcuMotorPair(
+    MotorConnection first, MotorConnection second) {
+  auto pair = std::make_shared<SharedPairBus>();
+  pair->first = std::move(first);
+  pair->second = std::move(second);
+  return {std::make_unique<SharedJmcuMotor>(pair, pair->first.node),
+          std::make_unique<SharedJmcuMotor>(pair, pair->second.node)};
 }
 
 }  // namespace jointsysid

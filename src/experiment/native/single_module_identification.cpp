@@ -102,6 +102,14 @@ bool loadYamlConfig(const std::string &path, SingleModuleConfig &config,
       error = "config file must contain a YAML mapping";
       return false;
     }
+    if (root["settle_time_s"]) {
+      error = "settle_time_s is no longer supported for identification; remove it from the configuration";
+      return false;
+    }
+    if (root["hold_kp"] || root["hold_kd"]) {
+      error = "hold_kp and hold_kd are no longer supported; tested motor gains must remain zero";
+      return false;
+    }
 
     const auto readDouble = [&](const char *key, double &target) {
       const auto node = root[key];
@@ -186,6 +194,7 @@ bool loadYamlConfig(const std::string &path, SingleModuleConfig &config,
     long long period = config.transmit_period_ms;
     long long bitrate = config.bitrate;
     long long node = config.node;
+    long long drag_node = config.drag_node;
     std::string output_dir = config.output_dir;
     if (!readString("torque_source", config.torque_source) ||
         !readString("axis_side", config.axis_side) ||
@@ -196,12 +205,23 @@ bool loadYamlConfig(const std::string &path, SingleModuleConfig &config,
         !readUint("command_id", config.command_id) ||
         !readUint("feedback_id", config.feedback_id) ||
         !readDouble("sample_rate_hz", config.sample_rate_hz) ||
-        !readDouble("settle_time_s", config.settle_time_s) ||
         !readDouble("duration_s", config.excitation_duration_s) ||
         !readDoubleSequence("excitation_frequencies_hz", config.excitation_frequencies_hz) ||
         !readDoubleSequence("excitation_amplitudes_nm", config.excitation_amplitudes_nm) ||
-        !readDouble("hold_kp", config.hold_kp) ||
-        !readDouble("hold_kd", config.hold_kd) ||
+        !readBool("drag_enabled", config.drag_enabled) ||
+        !readInt("drag_node", drag_node) ||
+        !readUint("drag_command_id", config.drag_command_id) ||
+        !readUint("drag_feedback_id", config.drag_feedback_id) ||
+        !readDoubleSequence("drag_frequencies_hz", config.drag_frequencies_hz) ||
+        !readDoubleSequence("drag_amplitudes_rad_s", config.drag_amplitudes_rad_s) ||
+        !readDouble("drag_kd", config.drag_kd) ||
+        !readDouble("drag_ki", config.drag_ki) ||
+        !readDouble("drag_error_derivative_gain", config.drag_error_derivative_gain) ||
+        !readDouble("drag_derivative_filter_s", config.drag_derivative_filter_s) ||
+        !readDouble("drag_integral_limit_nm", config.drag_integral_limit_nm) ||
+        !readDouble("drag_max_torque_nm", config.drag_max_torque_nm) ||
+        !readDouble("drag_max_velocity_rad_s", config.drag_max_velocity_rad_s) ||
+        !readDouble("drag_max_temperature_c", config.drag_max_temperature_c) ||
         !readDouble("excitation_kp", config.excitation_kp) ||
         !readDouble("excitation_kd", config.excitation_kd) ||
         !readDouble("max_position_delta_rad", config.max_position_delta_rad) ||
@@ -234,6 +254,8 @@ bool loadYamlConfig(const std::string &path, SingleModuleConfig &config,
     config.channel = static_cast<int>(channel);
     config.bitrate = static_cast<int>(bitrate);
     config.node = static_cast<std::uint8_t>(node);
+    if (drag_node < 1 || drag_node > 255) { error = "invalid drag_node"; return false; }
+    config.drag_node = static_cast<std::uint8_t>(drag_node);
     config.output_dir = output_dir;
     return true;
   } catch (const YAML::Exception &exception) {
@@ -291,12 +313,15 @@ bool writeMetadata(const SingleModuleConfig &config,
          << ",\n  \"initial_position_rad\": " << initial_position
          << ",\n  \"transmit_period_ms\": " << config.transmit_period_ms
          << ",\n  \"sample_rate_hz\": " << config.sample_rate_hz
-         << ",\n  \"settle_time_s\": " << config.settle_time_s
          << ",\n  \"excitation_duration_s\": " << config.excitation_duration_s
          << ",\n  \"excitation_frequencies_hz\": ";
   writeDoubleVector(stream, config.excitation_frequencies_hz);
   stream << ",\n  \"excitation_amplitudes_nm\": ";
   writeDoubleVector(stream, config.excitation_amplitudes_nm);
+  stream << ",\n  \"drag_enabled\": " << (config.drag_enabled ? "true" : "false")
+         << ",\n  \"drag_node\": " << static_cast<int>(config.drag_node)
+         << ",\n  \"drag_command_id\": " << config.drag_command_id
+         << ",\n  \"drag_feedback_id\": " << config.drag_feedback_id;
   stream
          << ",\n  \"max_position_delta_rad\": " << config.max_position_delta_rad
          << ",\n  \"max_velocity_rad_s\": " << config.max_velocity_rad_s
@@ -337,14 +362,11 @@ CAN:
 
 Excitation:
   --sample-rate HZ             CSV sampling rate, must be >= 100 Hz (default: 500)
-  --settle-time SEC            Position-hold time before excitation (default: 1)
   --duration SEC               Multisine excitation duration (default: 10)
-  --frequencies HZ,...         Excitation frequencies (default: 0.5)
-  --amplitudes NM,...          Excitation amplitudes (default: 0.2)
-  --hold-kp VALUE               Hold proportional gain (default: 2)
-  --hold-kd VALUE               Hold derivative gain (default: 0.1)
-  --excitation-kp VALUE         Excitation proportional gain (default: 0)
-  --excitation-kd VALUE         Excitation derivative gain (default: 0)
+  --frequencies HZ             Tested-motor sine frequency (default: 0.5)
+  --amplitudes NM              Tested-motor sine amplitude (default: 0.2)
+  --excitation-kp VALUE        Tested-motor proportional gain; must be 0
+  --excitation-kd VALUE        Tested-motor velocity gain; must be 0
 
 Safety:
   --max-position-delta RAD      Position range around the initial angle (default: 0.75)
@@ -382,14 +404,47 @@ bool SingleModuleIdentificationRunner::validate(const SingleModuleConfig &config
     error = "command-id and feedback-id must differ";
   else if (!std::isfinite(config.sample_rate_hz) || config.sample_rate_hz < 100.0)
     error = "sample-rate must be finite and at least 100 Hz to satisfy the 20 ms command watchdog";
-  else if (!std::isfinite(config.settle_time_s) || !std::isfinite(config.excitation_duration_s) ||
-           config.settle_time_s < 0.0 || config.excitation_duration_s <= 0.0)
-    error = "settle-time must be non-negative and duration must be positive";
+  else if (!std::isfinite(config.excitation_duration_s) || config.excitation_duration_s <= 0.0)
+    error = "duration must be finite and positive";
   else if (config.excitation_frequencies_hz.empty() || config.excitation_amplitudes_nm.empty())
     error = "excitation frequencies and amplitudes must be non-empty";
   else if (config.excitation_frequencies_hz.size() != config.excitation_amplitudes_nm.size())
     error = "excitation frequencies and amplitudes must have equal lengths";
+  else if (config.excitation_frequencies_hz.size() != 1)
+    error = "tested motor requires exactly one sine torque frequency and amplitude";
+  else if (config.excitation_kp != 0.0 || config.excitation_kd != 0.0)
+    error = "tested motor excitation kp and kd must both be zero";
+  else if (config.drag_enabled && (config.drag_node == 0 || config.node == config.drag_node || config.command_id == config.drag_command_id ||
+           config.feedback_id == config.drag_feedback_id || config.command_id == config.drag_feedback_id ||
+           config.feedback_id == config.drag_command_id || config.drag_command_id == config.drag_feedback_id ||
+           config.drag_command_id == 0 || config.drag_command_id > 0x7ff || config.drag_feedback_id == 0 ||
+           config.drag_feedback_id > 0x7ff))
+    error = "both motors require distinct nodes and CAN IDs";
+  else if (config.drag_enabled && (config.drag_frequencies_hz.empty() ||
+           config.drag_frequencies_hz.size() != config.drag_amplitudes_rad_s.size()))
+    error = "drag velocity frequencies and amplitudes must be non-empty and have equal lengths";
   else {
+    if (config.drag_enabled) {
+      for (std::size_t i = 0; i < config.drag_frequencies_hz.size(); ++i) {
+        if (!std::isfinite(config.drag_frequencies_hz[i]) || config.drag_frequencies_hz[i] <= 0 ||
+            config.drag_frequencies_hz[i] >= config.sample_rate_hz / 2 ||
+            !std::isfinite(config.drag_amplitudes_rad_s[i]) || config.drag_amplitudes_rad_s[i] <= 0) {
+          error = "drag velocity frequencies and amplitudes must be finite and positive, frequencies below Nyquist";
+          return false;
+        }
+      }
+      if (!(std::isfinite(config.drag_kd) && config.drag_kd > 0 &&
+            std::isfinite(config.drag_ki) && config.drag_ki >= 0 &&
+            std::isfinite(config.drag_error_derivative_gain) && config.drag_error_derivative_gain >= 0 &&
+            std::isfinite(config.drag_derivative_filter_s) && config.drag_derivative_filter_s > 0 &&
+            std::isfinite(config.drag_integral_limit_nm) && config.drag_integral_limit_nm > 0 &&
+            std::isfinite(config.drag_max_torque_nm) && config.drag_max_torque_nm > 0 &&
+            std::isfinite(config.drag_max_velocity_rad_s) && config.drag_max_velocity_rad_s > 0 &&
+            std::isfinite(config.drag_max_temperature_c) && config.drag_max_temperature_c > 0)) {
+        error = "configure finite drag control gains and positive safety limits";
+        return false;
+      }
+    }
     for (std::size_t index = 0; index < config.excitation_frequencies_hz.size(); ++index) {
       const double frequency_hz = config.excitation_frequencies_hz[index];
       const double amplitude_nm = config.excitation_amplitudes_nm[index];
@@ -406,14 +461,13 @@ bool SingleModuleIdentificationRunner::validate(const SingleModuleConfig &config
         return false;
       }
     }
-    if (config.hold_kp >= 0.0 && config.hold_kd >= 0.0 && config.excitation_kp >= 0.0 &&
-        config.excitation_kd >= 0.0 && config.max_position_delta_rad > 0.0 &&
+    if (config.excitation_kp >= 0.0 && config.excitation_kd >= 0.0 && config.max_position_delta_rad > 0.0 &&
         config.max_velocity_rad_s > 0.0 && config.max_torque_nm > 0.0 &&
         config.max_temperature_c > 0.0 && config.startup_timeout_s > 0.0 &&
         config.feedback_timeout_s > 0.0 && !config.output_dir.empty()) {
       return true;
     }
-    if (config.hold_kp < 0.0 || config.hold_kd < 0.0 || config.excitation_kp < 0.0 || config.excitation_kd < 0.0)
+    if (config.excitation_kp < 0.0 || config.excitation_kd < 0.0)
       error = "control gains must be non-negative";
     else if (!(config.max_position_delta_rad > 0.0) || !(config.max_velocity_rad_s > 0.0) ||
              !(config.max_torque_nm > 0.0) || !(config.max_temperature_c > 0.0))
@@ -486,8 +540,6 @@ bool SingleModuleIdentificationRunner::parseArguments(int argc, char **argv,
       config.feedback_id = static_cast<std::uint32_t>(parsed);
     } else if (option == "--sample-rate") {
       if (!parseNumber(value, config.sample_rate_hz)) { error = "invalid sample-rate"; return false; }
-    } else if (option == "--settle-time") {
-      if (!parseNumber(value, config.settle_time_s)) { error = "invalid settle-time"; return false; }
     } else if (option == "--duration") {
       if (!parseNumber(value, config.excitation_duration_s)) { error = "invalid duration"; return false; }
     } else if (option == "--frequencies") {
@@ -520,10 +572,6 @@ bool SingleModuleIdentificationRunner::parseArguments(int argc, char **argv,
         start = end + 1;
       }
       config.excitation_amplitudes_nm = std::move(parsed);
-    } else if (option == "--hold-kp") {
-      if (!parseNumber(value, config.hold_kp)) { error = "invalid hold-kp"; return false; }
-    } else if (option == "--hold-kd") {
-      if (!parseNumber(value, config.hold_kd)) { error = "invalid hold-kd"; return false; }
     } else if (option == "--excitation-kp") {
       if (!parseNumber(value, config.excitation_kp)) { error = "invalid excitation-kp"; return false; }
     } else if (option == "--excitation-kd") {
@@ -558,17 +606,18 @@ double SingleModuleIdentificationRunner::multisineTorque(const SingleModuleConfi
   return torque;
 }
 
-double SingleModuleIdentificationRunner::excitationTorque(const SingleModuleConfig &config,
-                                                          double time_s) {
-  if (time_s < config.settle_time_s) return 0.0;
-  return multisineTorque(config, time_s - config.settle_time_s);
-}
-
 SingleModuleIdentificationRunner::SingleModuleIdentificationRunner(SingleModuleConfig config,
-    std::unique_ptr<jointsysid::IMotor> motor)
-    : config_(std::move(config)), motor_(std::move(motor)) {}
+    std::unique_ptr<jointsysid::IMotor> motor, std::unique_ptr<TorqueSensor> sensor,
+    std::unique_ptr<jointsysid::IMotor> drag_motor)
+    : config_(std::move(config)), motor_(std::move(motor)), sensor_(std::move(sensor)),
+      drag_motor_(std::move(drag_motor)) {}
 
 int SingleModuleIdentificationRunner::run() {
+  std::string validation_error;
+  if (!validate(config_, validation_error)) {
+    std::cerr << "invalid identification configuration: " << validation_error << '\n';
+    return 1;
+  }
   if (config_.dry_run) {
     std::cout << "dry-run: no CAN interface will be opened\n"
               << "  backend=" << (config_.backend.empty() ? "auto" : config_.backend)
@@ -577,7 +626,6 @@ int SingleModuleIdentificationRunner::run() {
               << " command_id=0x" << std::hex << config_.command_id
               << " feedback_id=0x" << config_.feedback_id << std::dec << "\n"
               << "  sample_rate_hz=" << config_.sample_rate_hz
-              << " settle_time_s=" << config_.settle_time_s
               << " duration_s=" << config_.excitation_duration_s
               << " excitation_frequencies_hz=";
     writeDoubleVector(std::cout, config_.excitation_frequencies_hz);
@@ -586,6 +634,23 @@ int SingleModuleIdentificationRunner::run() {
     std::cout
               << " feedback_continuity="
               << (config_.feedback_continuity_enabled ? "on" : "off") << '\n';
+    if (config_.drag_enabled) {
+      std::cout << "  drag_node=" << static_cast<int>(config_.drag_node)
+                << " command_id=0x" << std::hex << config_.drag_command_id
+                << " feedback_id=0x" << config_.drag_feedback_id << std::dec
+                << " kd=" << config_.drag_kd << " ki=" << config_.drag_ki
+                << " derivative_gain=" << config_.drag_error_derivative_gain
+                << " derivative_filter_s=" << config_.drag_derivative_filter_s
+                << " integral_limit_nm=" << config_.drag_integral_limit_nm
+                << " max_torque_nm=" << config_.drag_max_torque_nm
+                << " max_velocity_rad_s=" << config_.drag_max_velocity_rad_s
+                << " max_temperature_c=" << config_.drag_max_temperature_c
+                << " frequencies_hz=";
+      writeDoubleVector(std::cout, config_.drag_frequencies_hz);
+      std::cout << " amplitudes_rad_s=";
+      writeDoubleVector(std::cout, config_.drag_amplitudes_rad_s);
+      std::cout << '\n';
+    }
     return 0;
   }
 
@@ -608,7 +673,10 @@ int SingleModuleIdentificationRunner::run() {
   }
   csv << "timestamp_s,feedback_received_timestamp_s,feedback_age_ms,position_rad,"
          "velocity_rad_s,torque_nm,command_torque_nm,motor_temperature_c,"
-         "mos_temperature_c,actual_state,error_code,error_rank,online,valid,phase,sample_observed_timestamp_s\n";
+         "mos_temperature_c,actual_state,error_code,error_rank,online,valid,phase,sample_observed_timestamp_s,"
+         "target_position_rad,target_velocity_rad_s,kp,kd,mit_target_torque_nm,sensor_torque_nm,"
+         "drag_position_rad,drag_velocity_rad_s,drag_feedback_torque_nm,drag_target_velocity_rad_s,"
+         "drag_speed_error_rad_s,drag_integral_torque_nm,drag_derivative_torque_nm,drag_feedforward_torque_nm,drag_mit_target_torque_nm\n";
   csv << std::setprecision(17);
 
   if (!writeMetadata(config_, metadata_path, 0.0, "starting", "", 0)) {
@@ -636,10 +704,30 @@ int SingleModuleIdentificationRunner::run() {
   connection.feedback_timeout = feedback_timeout;
   connection.transmit_period = std::chrono::milliseconds(config_.transmit_period_ms);
   connection.feedback_continuity_enabled = config_.feedback_continuity_enabled;
-  auto bus = motor_ ? std::move(motor_) : jointsysid::makeJmcuMotor(connection);
+  std::unique_ptr<jointsysid::IMotor> bus;
+  std::unique_ptr<jointsysid::IMotor> drag;
+  if (config_.drag_enabled && !motor_ && !drag_motor_) {
+    auto drag_connection = connection;
+    drag_connection.node = config_.drag_node;
+    drag_connection.command_id = config_.drag_command_id;
+    drag_connection.feedback_id = config_.drag_feedback_id;
+    auto pair = jointsysid::makeJmcuMotorPair(connection, drag_connection);
+    bus = std::move(pair.first);
+    drag = std::move(pair.second);
+  } else {
+    bus = motor_ ? std::move(motor_) : jointsysid::makeJmcuMotor(connection);
+    drag = std::move(drag_motor_);
+  }
   if (!bus->connect()) {
     writeMetadata(config_, metadata_path, 0.0, "aborted", "CAN open failed", 0);
     std::cerr << "CAN open failed: " << bus->lastError() << '\n';
+    return 1;
+  }
+  if (config_.drag_enabled && (!drag || !drag->connect())) {
+    bus->disable();
+    bus->close();
+    writeMetadata(config_, metadata_path, 0.0, "aborted", "drag motor connect failed", 0);
+    std::cerr << "drag motor connect failed\n";
     return 1;
   }
 
@@ -652,8 +740,7 @@ int SingleModuleIdentificationRunner::run() {
     safe_shutdown_done = true;
     motor_control::MotorCommand safe_command{};
     safe_command.position_rad = initial_position;
-    safe_command.kp = config_.hold_kp;
-    safe_command.kd = config_.hold_kd;
+    if (drag) drag->disable();
     if (enabled) {
       if (status == "completed") for (int index = 0; index < 5; ++index) {
         bus->sendMitCommand(safe_command);
@@ -661,6 +748,7 @@ int SingleModuleIdentificationRunner::run() {
       }
     }
     bus->disable();
+    if (drag) drag->close();
     bus->close();
     const auto discontinuous_feedback =
         bus->statistics().discontinuous_feedback;
@@ -674,21 +762,25 @@ int SingleModuleIdentificationRunner::run() {
                                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                     std::chrono::duration<double>(config_.startup_timeout_s));
   std::optional<motor_control::MotorState> state;
+  std::optional<motor_control::MotorState> drag_state;
   while (!stop_requested && std::chrono::steady_clock::now() < startup_deadline) {
     state = bus->readState();
-    if (state && state->valid && state->online) break;
+    if (drag) drag_state = drag->readState();
+    if (state && state->valid && state->online &&
+        (!drag || (drag_state && drag_state->valid && drag_state->online))) break;
     std::this_thread::sleep_for(5ms);
   }
   if (stop_requested) {
     safeShutdown("aborted", "stop requested while waiting for feedback");
     return 1;
   }
-  if (!state || !state->valid || !state->online) {
+  if (!state || !state->valid || !state->online ||
+      (drag && (!drag_state || !drag_state->valid || !drag_state->online))) {
     safeShutdown("aborted", "feedback startup timeout");
     std::cerr << "feedback startup timeout\n";
     return 1;
   }
-  if (isFaulted(*state)) {
+  if (isFaulted(*state) || (drag && isFaulted(*drag_state))) {
     safeShutdown("aborted", "motor reported a fault before enable");
     std::cerr << "motor fault before enable: error=" << static_cast<int>(state->error_code)
               << " rank=" << static_cast<int>(state->error_rank) << '\n';
@@ -697,35 +789,47 @@ int SingleModuleIdentificationRunner::run() {
   initial_position = state->position_rad;
   motor_control::MotorCommand initial_command{};
   initial_command.position_rad = initial_position;
-  initial_command.kp = config_.hold_kp;
-  initial_command.kd = config_.hold_kd;
   if (!bus->sendMitCommand(initial_command) || !bus->enable()) {
     safeShutdown("aborted", "enable command failed");
     std::cerr << "enable command failed: " << bus->lastError() << '\n';
     return 1;
   }
   enabled = true;
+  if (drag) {
+    motor_control::MotorCommand drag_initial{};
+    drag_initial.kd = config_.drag_kd;
+    if (!drag->sendMitCommand(drag_initial) || !drag->enable()) {
+      safeShutdown("aborted", "drag enable command failed");
+      std::cerr << "drag enable command failed\n";
+      return 1;
+    }
+  }
 
   const auto period = std::chrono::duration<double>(1.0 / config_.sample_rate_hz);
   const auto start = std::chrono::steady_clock::now();
   auto next_sample = start;
   const auto end = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                  std::chrono::duration<double>(
-                                      config_.settle_time_s + config_.excitation_duration_s));
+                                  std::chrono::duration<double>(config_.excitation_duration_s));
   std::string stop_reason = "completed";
   bool completed = true;
   std::uint64_t sample_index = 0;
+  double drag_integral = 0.0;
+  double drag_derivative = 0.0;
+  double previous_error = 0.0;
+  bool have_previous_error = false;
+  auto previous_sample = start;
   std::cout << "running single-module excitation; press Ctrl+C for safe stop\n";
   while (!stop_requested && std::chrono::steady_clock::now() < end) {
     const auto now = std::chrono::steady_clock::now();
     const double timestamp_s = static_cast<double>(sample_index) / config_.sample_rate_hz;
     state = bus->readState();
-    const double command_torque = excitationTorque(config_, timestamp_s);
+    if (drag) drag_state = drag->readState();
+    const double command_torque = multisineTorque(config_, timestamp_s);
     motor_control::MotorCommand command{};
     command.position_rad = initial_position;
     command.torque_nm = command_torque;
-    command.kp = timestamp_s < config_.settle_time_s ? config_.hold_kp : config_.excitation_kp;
-    command.kd = timestamp_s < config_.settle_time_s ? config_.hold_kd : config_.excitation_kd;
+    command.kp = config_.excitation_kp;
+    command.kd = config_.excitation_kd;
 
     const auto health = bus->health();
     if (!health.running || !health.transport_open || health.statistics.transport_errors != 0) {
@@ -750,8 +854,54 @@ int SingleModuleIdentificationRunner::run() {
                std::abs(state->torque_nm) > config_.max_torque_nm) {
       completed = false;
       stop_reason = "torque safety limit exceeded";
+    } else if (drag && (!drag_state || !drag_state->valid || !drag_state->online ||
+                        !drag->health().running || !drag->health().transport_open ||
+                        drag->health().statistics.transport_errors != 0)) {
+      completed = false;
+      stop_reason = "drag motor feedback or bus failure";
+    } else if (drag && (isFaulted(*drag_state) || overTemperature(*drag_state, config_.drag_max_temperature_c) ||
+                        std::abs(drag_state->velocity_rad_s) > config_.drag_max_velocity_rad_s ||
+                        std::abs(drag_state->torque_nm) > config_.drag_max_torque_nm)) {
+      completed = false;
+      stop_reason = "drag motor fault or safety limit exceeded";
     }
     if (!completed) break;
+    motor_control::MotorCommand drag_command{};
+    double drag_error = 0.0;
+    double derivative_torque = 0.0;
+    double drag_total = 0.0;
+    if (drag) {
+      for (std::size_t i = 0; i < config_.drag_frequencies_hz.size(); ++i)
+        drag_command.velocity_rad_s += config_.drag_amplitudes_rad_s[i] *
+            std::sin(2.0 * kPi * config_.drag_frequencies_hz[i] * timestamp_s);
+      drag_error = drag_command.velocity_rad_s - drag_state->velocity_rad_s;
+      const double dt = std::chrono::duration<double>(now - previous_sample).count();
+      if (have_previous_error && dt > 0.0) {
+        drag_integral = std::clamp(drag_integral + config_.drag_ki * drag_error * dt,
+                                   -config_.drag_integral_limit_nm, config_.drag_integral_limit_nm);
+        const double raw_derivative = (drag_error - previous_error) / dt;
+        const double alpha = dt / (config_.drag_derivative_filter_s + dt);
+        drag_derivative += alpha * (raw_derivative - drag_derivative);
+      }
+      previous_sample = now;
+      previous_error = drag_error;
+      have_previous_error = true;
+      derivative_torque = config_.drag_error_derivative_gain * drag_derivative;
+      drag_command.kd = config_.drag_kd;
+      drag_command.torque_nm = drag_integral + derivative_torque;
+      drag_total = drag_command.torque_nm + drag_command.kd * drag_error;
+      if (!std::isfinite(drag_total) || std::abs(drag_total) > config_.drag_max_torque_nm ||
+          std::abs(drag_command.velocity_rad_s) > config_.drag_max_velocity_rad_s) {
+        completed = false;
+        stop_reason = "drag target torque or velocity safety limit exceeded";
+        break;
+      }
+      if (!drag->sendMitCommand(drag_command)) {
+        completed = false;
+        stop_reason = "drag command transmission failed";
+        break;
+      }
+    }
     if (!bus->sendMitCommand(command)) {
       completed = false;
       stop_reason = "command transmission failed";
@@ -768,14 +918,26 @@ int SingleModuleIdentificationRunner::run() {
     const auto mos_temperature = state->mos_temperature_c
                                     ? std::to_string(*state->mos_temperature_c)
                                     : "";
+    const double mit_torque = command.torque_nm + command.kp * (command.position_rad - state->position_rad)
+                            + command.kd * (command.velocity_rad_s - state->velocity_rad_s);
+    const auto sensor_torque = sensor_ ? sensor_->readTorqueNm() : std::nullopt;
     csv << timestamp_s << ',' << feedback_timestamp_s << ',' << feedback_age_ms << ','
         << state->position_rad << ',' << state->velocity_rad_s << ',' << state->torque_nm << ','
         << command_torque << ',' << motor_temperature << ',' << mos_temperature << ','
         << static_cast<int>(state->actual_state) << ','
         << static_cast<int>(state->error_code) << ',' << static_cast<int>(state->error_rank)
         << ',' << state->online << ',' << state->valid << ','
-        << (timestamp_s < config_.settle_time_s ? "hold" : "excitation")
-        << ',' << std::chrono::duration<double>(now - start).count() << '\n';
+        << "excitation"
+        << ',' << std::chrono::duration<double>(now - start).count()
+        << ',' << command.position_rad << ',' << command.velocity_rad_s << ',' << command.kp << ',' << command.kd
+        << ',' << mit_torque << ',';
+    if (sensor_torque && std::isfinite(*sensor_torque)) csv << *sensor_torque;
+    if (drag) {
+      csv << ',' << drag_state->position_rad << ',' << drag_state->velocity_rad_s << ',' << drag_state->torque_nm
+          << ',' << drag_command.velocity_rad_s << ',' << drag_error << ',' << drag_integral << ',' << derivative_torque
+          << ',' << drag_command.torque_nm << ',' << drag_total;
+    } else csv << ",,,,,,,,,";
+    csv << '\n';
 
     if (!csv) {
       completed = false;

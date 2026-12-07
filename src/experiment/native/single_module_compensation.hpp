@@ -3,34 +3,13 @@
 #include <cstdint>
 #include <memory>
 #include "motor.hpp"
+#include "torque_sensor.hpp"
 #include <cstddef>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 namespace raitdog_parameter_identification {
-
-struct CompensationTrajectory {
-  double position_rad{0.0};
-  double velocity_rad_s{0.0};
-  double acceleration_rad_s2{0.0};
-};
-
-struct TrackingSample {
-  double target_position_rad{0.0};
-  double position_rad{0.0};
-  double target_velocity_rad_s{0.0};
-  double velocity_rad_s{0.0};
-};
-
-struct TrackingMetrics {
-  std::size_t sample_count{0};
-  double position_error_rms_rad{0.0};
-  double position_error_mean_abs_rad{0.0};
-  double position_error_max_abs_rad{0.0};
-  double velocity_error_rms_rad_s{0.0};
-  double velocity_error_max_abs_rad_s{0.0};
-};
 
 struct CompensationTestConfig {
   std::string torque_source{"drive_feedback"};
@@ -46,18 +25,15 @@ struct CompensationTestConfig {
   std::uint32_t feedback_id{0x006};
 
   double sample_rate_hz{500.0};
-  double settle_time_s{2.0};
   double duration_s{10.0};
-  double position_amplitude_rad{0.2};
+  double torque_amplitude_nm{0.2};
   double excitation_frequency_hz{0.1};
-  double kp{10.0};
-  double kd{0.2};
+  double acceleration_filter_s{0.05};
 
   double coulomb_friction_nm{0.0};
   double viscous_damping_nms_rad{0.0};
   double equivalent_inertia_kgm2{0.0};
   bool compensation_enabled{true};
-  bool plot_enabled{true};
   bool feedback_continuity_enabled{true};
 
   double max_position_delta_rad{0.5};
@@ -78,19 +54,18 @@ class CompensationTestRunner {
                              std::string& error);
   static std::string usage();
   static bool validate(const CompensationTestConfig& config, std::string& error);
-  static CompensationTrajectory trajectory(const CompensationTestConfig& config,
-                                           double time_s, double initial_position_rad);
+  static double targetTorque(const CompensationTestConfig& config, double time_s);
   static double feedforwardTorque(const CompensationTestConfig& config,
-                                  double desired_velocity_rad_s,
-                                  double desired_acceleration_rad_s2);
-  static TrackingMetrics summarizeTracking(const std::vector<TrackingSample>& samples);
+                                  double velocity_rad_s, double acceleration_rad_s2);
 
-  explicit CompensationTestRunner(CompensationTestConfig config, std::unique_ptr<jointsysid::IMotor> motor = nullptr);
+  explicit CompensationTestRunner(CompensationTestConfig config, std::unique_ptr<jointsysid::IMotor> motor = nullptr,
+                                  std::unique_ptr<TorqueSensor> sensor = nullptr);
   int run();
 
  private:
   CompensationTestConfig config_;
   std::unique_ptr<jointsysid::IMotor> motor_;
+  std::unique_ptr<TorqueSensor> sensor_;
 };
 
 }  // namespace raitdog_parameter_identification

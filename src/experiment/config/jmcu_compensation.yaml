@@ -8,26 +8,24 @@ interface: can0
 torque_source: drive_feedback
 axis_side: unknown
 load_description: unknown
-node: 4
-command_id: 0x004
-feedback_id: 0x008
+node: 2                 # 示例：应与被测电机实际节点一致
+command_id: 0x002       # 上台架前核实
+feedback_id: 0x006      # 上台架前核实
 bitrate: 1000000
 transmit_period_ms: 2
 
 sample_rate_hz: 500.0
-settle_time_s: 2.0
 duration_s: 20.0
-position_amplitude_rad: 0.6
-excitation_frequency_hz: 0.1
-kp: 20.0
-kd: 0.4
+torque_amplitude_nm: 0.2  # 期望输出的单频正弦力矩幅值，示例值需按台架确认
+excitation_frequency_hz: 0.1  # 正弦频率，Hz
+acceleration_filter_s: 0.05   # 反馈速度微分的一阶滤波时间常数，s
 
-# 当前候选辨识结果
+# 以下仅为旧示例参数；使用 jointsysid compensate 时由辨识结果覆盖。
+# 直接调用原生程序时必须自行替换为有效的实际辨识结果。
 coulomb_friction_nm: 3.17
 viscous_damping_nms_rad: 2.34
 equivalent_inertia_kgm2: 0.122
 compensation_enabled: false
-plot_enabled: true
 feedback_continuity_enabled: false
 
 max_position_delta_rad: 1.5
@@ -37,4 +35,4 @@ max_temperature_c: 80.0
 startup_timeout_s: 3.0
 feedback_timeout_s: 0.05
 
-output_dir: data/runs/example/compensation/off
+output_dir: src/data/runs/example/compensation/off
