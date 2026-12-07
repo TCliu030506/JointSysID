@@ -37,6 +37,7 @@ struct SingleModuleConfig {
   double drag_kd{0.0}; // MIT velocity error gain
   double drag_ki{0.0};
   double drag_error_derivative_gain{0.0};
+  double drag_load_feedforward_gain{0.0};
   double drag_derivative_filter_s{0.02};
   double drag_integral_limit_nm{0.0};
   double drag_max_torque_nm{0.0};

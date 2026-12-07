@@ -1,3 +1,5 @@
+#include "can_timing_log.hpp"
+#include <limits>
 #include "single_module_compensation.hpp"
 
 #include <algorithm>
@@ -488,8 +490,25 @@ int CompensationTestRunner::run() {
          "velocity_rad_s,estimated_acceleration_rad_s2,reference_torque_nm,"
          "compensation_torque_nm,command_torque_nm,torque_nm,sensor_torque_nm,"
          "motor_temperature_c,mos_temperature_c,actual_state,error_code,"
-         "error_rank,online,valid,phase,sample_observed_timestamp_s\n";
+         "error_rank,online,valid,phase,sample_observed_timestamp_s,command_submit_begin_s,command_submit_end_s,sensor_read_begin_s,sensor_read_end_s\n";
   csv << std::setprecision(17);
+  csv.flush();
+  if (!csv) {
+    writeMetadata(config_, metadata_path, 0.0, "aborted", "data recording failed", 0);
+    return 1;
+  }
+
+  const auto planned_samples = std::ceil(config_.duration_s * config_.sample_rate_hz);
+  if (!std::isfinite(planned_samples) || planned_samples > 1000000) {
+    std::cerr << "run exceeds the one-million-sample recording capacity\n";
+    return 1;
+  }
+  SampleBuffer<24, 18> samples(static_cast<std::size_t>(planned_samples) + 2);
+  ExperimentPacer pacer;
+  if (!pacer.ready()) {
+    writeMetadata(config_, metadata_path, 0.0, "aborted", "high-resolution timer unavailable", 0);
+    return 1;
+  }
 
   if (!writeMetadata(config_, metadata_path, 0.0, "starting", "", 0)) {
     std::cerr << "failed to write metadata\n";
@@ -516,9 +535,28 @@ int CompensationTestRunner::run() {
   connection.feedback_timeout = feedback_timeout;
   connection.transmit_period = std::chrono::milliseconds(config_.transmit_period_ms);
   connection.feedback_continuity_enabled = config_.feedback_continuity_enabled;
+  CanTimingLog can_timing;
+  auto trace_origin = ExperimentClock::now();
+  if (connection.backend == "kvaser") {
+    const double expected_events = std::ceil(config_.duration_s * 1000.0 /
+        config_.transmit_period_ms * 1.0 * 3.5);
+    if (expected_events > 4000000) {
+      std::cerr << "run exceeds CAN timing buffer capacity\n";
+      return 1;
+    }
+    if (!can_timing.open(config_.output_dir / "compensation_measurements.can.csv",
+                         static_cast<std::size_t>(expected_events) + 10000)) {
+      std::cerr << "failed to open CAN timing log\n";
+      return 1;
+    }
+    connection.timing_sink = [&](const motor_control::CanTimingEvent& event) noexcept {
+      can_timing.append(event);
+    };
+  }
   auto bus = motor_ ? std::move(motor_) : jointsysid::makeJmcuMotor(connection);
   if (!bus->connect()) {
     writeMetadata(config_, metadata_path, 0.0, "aborted", "CAN open failed", 0);
+    can_timing.save(trace_origin);
     std::cerr << "CAN open failed: " << bus->lastError() << '\n';
     return 1;
   }
@@ -540,11 +578,14 @@ int CompensationTestRunner::run() {
     }
     bus->disable();
     bus->close();
-    csv.flush();
     const auto discontinuous_feedback =
         bus->statistics().discontinuous_feedback;
-    metadata_ok = writeMetadata(config_, metadata_path, initial_position, status, reason,
-                  discontinuous_feedback);
+    const bool can_saved = can_timing.save(trace_origin);
+    const bool saved = samples.save(csv, "trajectory");
+    metadata_ok = writeMetadata(config_, metadata_path, initial_position,
+                  saved && can_saved ? status : "aborted",
+                  !saved ? "data recording failed" : !can_saved ? "CAN timing log incomplete" : reason,
+                  discontinuous_feedback) && saved && can_saved;
   };
 
   std::cout << "waiting for valid feedback from node " << static_cast<int>(config_.node)
@@ -586,9 +627,13 @@ int CompensationTestRunner::run() {
   std::cout << "running compensation test; compensation="
             << (config_.compensation_enabled ? "on" : "off")
             << ", press Ctrl+C for safe stop\n";
-  const auto period = std::chrono::duration<double>(1.0 / config_.sample_rate_hz);
-  const auto start = std::chrono::steady_clock::now();
+  const auto period = std::chrono::ceil<ExperimentClock::duration>(
+      std::chrono::duration<double>(1.0 / config_.sample_rate_hz));
+  const auto start = ExperimentClock::now();
+  trace_origin = start;
   auto next_sample = start;
+  auto last_submit = start;
+  const auto command_timeout = jointsysid::commandTimeout(connection.transmit_period);
   const auto end = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                   std::chrono::duration<double>(config_.duration_s));
   std::string stop_reason = "completed";
@@ -600,13 +645,15 @@ int CompensationTestRunner::run() {
 
   while (!stop_requested && std::chrono::steady_clock::now() < end) {
     const auto now = std::chrono::steady_clock::now();
-    const double timestamp_s = static_cast<double>(sample_index) / config_.sample_rate_hz;
+    const double timestamp_s = elapsedSeconds(now, start);
     state = bus->readState();
+    const auto state_observed = ExperimentClock::now();
     const auto health = bus->health();
     if (!health.running || !health.transport_open || health.statistics.transport_errors != 0) {
       completed = false;
       stop_reason = "CAN bus health failure";
-    } else if (!state || !state->valid || !state->online) {
+    } else if (!state || !state->valid || !state->online ||
+               ExperimentClock::now() - state->received_at > feedback_timeout) {
       completed = false;
       stop_reason = "feedback invalid or timed out";
     } else if (state->error_code != 0 || state->error_rank != 0) {
@@ -646,50 +693,48 @@ int CompensationTestRunner::run() {
     motor_control::MotorCommand command{};
     command.position_rad = initial_position;
     command.torque_nm = estimated_total;
-    if (!bus->sendMitCommand(command)) {
+    const auto submit_begin = ExperimentClock::now();
+    if (submit_begin - last_submit >= command_timeout) {
       completed = false;
-      stop_reason = "command transmission failed";
+      stop_reason = "command submission deadline missed";
       break;
     }
-
-    const double feedback_timestamp_s =
-        std::chrono::duration<double>(state->received_at - start).count();
-    const double feedback_age_ms =
-        std::chrono::duration<double, std::milli>(now - state->received_at).count();
-    const auto motor_temperature = state->motor_temperature_c
-                                       ? std::to_string(*state->motor_temperature_c)
-                                       : "";
-    const auto mos_temperature = state->mos_temperature_c
-                                    ? std::to_string(*state->mos_temperature_c)
-                                    : "";
-    const auto sensor_torque = sensor_ ? sensor_->readTorqueNm() : std::nullopt;
-    csv << timestamp_s << ',' << feedback_timestamp_s << ',' << feedback_age_ms << ','
-        << state->position_rad << ',' << state->velocity_rad_s << ','
-        << acceleration << ',' << reference << ',' << compensation << ',' << estimated_total << ','
-        << state->torque_nm << ',';
-    if (sensor_torque && std::isfinite(*sensor_torque)) csv << *sensor_torque;
-    csv << ',' << motor_temperature << ',' << mos_temperature << ','
-        << static_cast<int>(state->actual_state) << ',' << static_cast<int>(state->error_code)
-        << ',' << static_cast<int>(state->error_rank) << ',' << state->online << ','
-        << state->valid << ',' << "trajectory"
-        << ',' << std::chrono::duration<double>(now - start).count() << '\n';
-    if (!csv) {
+    if (!bus->sendMitCommand(command)) {
       completed = false;
-      stop_reason = "data recording failed";
+      stop_reason = "command submission failed";
+      break;
+    }
+    const auto submit_end = ExperimentClock::now();
+    last_submit = submit_begin;
+
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+    const auto sensor_begin = ExperimentClock::now();
+    const auto sensor_torque = sensor_ ? sensor_->readTorqueNm() : std::nullopt;
+    const auto sensor_end = ExperimentClock::now();
+    if (!samples.append({
+        timestamp_s, elapsedSeconds(state->received_at, start),
+        1000 * elapsedSeconds(state_observed, state->received_at), state->position_rad,
+        state->velocity_rad_s, acceleration, reference, compensation, estimated_total, state->torque_nm,
+        sensor_torque.value_or(missing), state->motor_temperature_c.value_or(missing),
+        state->mos_temperature_c.value_or(missing), double(state->actual_state), double(state->error_code),
+        double(state->error_rank), double(state->online), double(state->valid), missing, timestamp_s,
+        elapsedSeconds(submit_begin, start), elapsedSeconds(submit_end, start),
+        sensor_ ? elapsedSeconds(sensor_begin, start) : missing,
+        sensor_ ? elapsedSeconds(sensor_end, start) : missing})) {
+      completed = false;
+      stop_reason = "sample buffer exhausted";
       break;
     }
     ++sample_index;
-    next_sample += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
-    std::this_thread::sleep_until(next_sample);
+    if (!pacer.waitNext(next_sample, period)) {
+      completed = false;
+      stop_reason = "high-resolution timer failed";
+      break;
+    }
   }
   if (stop_requested) {
     completed = false;
     stop_reason = "stop requested";
-  }
-  csv.flush();
-  if (!csv) {
-    completed = false;
-    stop_reason = "data recording failed";
   }
   safeShutdown(completed ? "completed" : "aborted", stop_reason);
   const auto discontinuous_feedback =

@@ -20,6 +20,7 @@
 namespace motor_control {
 namespace {
 
+constexpr unsigned long kTraceTickUs = 10;
 constexpr auto kIdleWait = std::chrono::milliseconds(1);
 constexpr unsigned long kTransmitCompletionTimeoutMilliseconds = 10;
 constexpr std::size_t kMaxReceiveQueueDepth = 1024;
@@ -59,6 +60,7 @@ struct KvaserTransport::Impl {
     bool stop_requested{false};
     bool failed{false};
     int channel{0};
+    CanTimingSink timing_sink;
     canHandle worker_handle{-1};
     std::string error;
 
@@ -137,6 +139,23 @@ struct KvaserTransport::Impl {
             return;
         }
 
+        if (timing_sink) {
+            unsigned long resolution = kTraceTickUs;
+            unsigned long tx_ack = 1;
+            auto status = canIoCtl(worker_handle, canIOCTL_SET_TIMER_SCALE, &resolution, sizeof(resolution));
+            if (status == canOK)
+                status = canIoCtl(worker_handle, canIOCTL_SET_TXACK, &tx_ack, sizeof(tx_ack));
+            if (status != canOK) {
+                canClose(worker_handle);
+                worker_handle = -1;
+                std::lock_guard<std::mutex> lock(mutex);
+                setErrorLocked("Kvaser timing trace setup: " + statusText(status));
+                start_complete = true;
+                condition.notify_all();
+                return;
+            }
+        }
+
         canStatus status = canSetBusParams(worker_handle, canBITRATE_1M,
                                            0, 0, 0, 0, 0);
         if (status == canOK) {
@@ -177,10 +196,15 @@ struct KvaserTransport::Impl {
             detail::runKvaserWorkerIteration(
                 request != nullptr,
                 [this, &request, &iteration_failed] {
+                    const auto begin = timing_sink ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const auto write_status = canWrite(
                         worker_handle, static_cast<long>(request->frame.id),
                         request->frame.data.data(), request->frame.dlc,
                         canMSG_STD);
+                    if (timing_sink)
+                        timing_sink({CanTimingKind::driver_write, begin, std::chrono::steady_clock::now(),
+                                     static_cast<long>(request->frame.id), request->frame.dlc,
+                                     canMSG_STD, 0, 0, write_status, request->frame.data});
                     if (write_status == canOK) {
                         completeRequest(request, CanIoStatus::ok);
                     } else {
@@ -207,9 +231,11 @@ struct KvaserTransport::Impl {
                         unsigned int flags = 0;
                         unsigned long timestamp = 0;
                         std::array<std::uint8_t, 8> data{};
+                        const auto begin = timing_sink ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         const auto read_status = canRead(
                             worker_handle, &id, data.data(), &dlc, &flags,
                             &timestamp);
+                        const auto end = timing_sink ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         if (read_status == canERR_NOMSG) {
                             return;
                         }
@@ -223,6 +249,15 @@ struct KvaserTransport::Impl {
                         }
 
                         received_any = true;
+                        const bool tx_ack = (flags & canMSG_TXACK) != 0;
+                        if (timing_sink) {
+                            const auto kind = tx_ack ? CanTimingKind::tx_ack :
+                                (flags & (canMSG_ERROR_FRAME | canMSGERR_OVERRUN)) ?
+                                    CanTimingKind::receive_error : CanTimingKind::receive;
+                            timing_sink({kind, begin, end, id, dlc, flags, static_cast<std::uint32_t>(timestamp),
+                                         kTraceTickUs, read_status, data});
+                        }
+                        if (tx_ack) continue;
                         const bool invalid =
                             id < 0 || id > 0x7FF || dlc != 8 ||
                             (flags & (canMSG_EXT | canMSG_RTR |
@@ -321,6 +356,7 @@ CanIoStatus KvaserTransport::open(const CanConfig& config) {
     impl_->malformed_receive_frames.store(0);
     impl_->dropped_receive_frames.store(0);
     impl_->channel = config.channel;
+    impl_->timing_sink = config.timing_sink;
     impl_->worker = std::thread(&Impl::run, impl_.get());
     impl_->condition.wait(lock, [this] { return impl_->start_complete; });
     const bool opened = impl_->open.load();

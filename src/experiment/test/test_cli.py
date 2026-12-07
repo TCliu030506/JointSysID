@@ -92,7 +92,7 @@ def test_compensation_on_overrides_disabled_configuration(tmp_path, monkeypatch)
                  "--native-bin-dir", str(tmp_path / "bin"), "--mode", "on", "--dry-run"]) == 0
     assert "--enable-compensation" in captured[0]
     assert captured[0][captured[0].index("--friction") + 1] == "1.0"
-    assert captured[0][captured[0].index("--output") + 1].endswith("compensation/on")
+    assert Path(captured[0][captured[0].index("--output") + 1]).parts[-2:] == ("compensation", "on")
 
 
 def test_compensation_comparison_rejects_different_experiment_config(tmp_path, monkeypatch):

@@ -22,6 +22,7 @@ struct MotorConnection {
   std::chrono::milliseconds feedback_timeout{50};
   std::chrono::milliseconds transmit_period{2};
   bool feedback_continuity_enabled{true};
+  motor_control::CanTimingSink timing_sink;
 };
 
 class IMotor {
@@ -41,6 +42,7 @@ class IMotor {
 std::unique_ptr<IMotor> makeJmcuMotor(MotorConnection config);
 std::pair<std::unique_ptr<IMotor>, std::unique_ptr<IMotor>> makeJmcuMotorPair(
     MotorConnection first, MotorConnection second);
+std::chrono::milliseconds commandTimeout(std::chrono::milliseconds transmit_period);
 motor_control::MotorConfig makeMotorConfig(const MotorConnection& config);
 motor_control::CanConfig makeCanConfig(const MotorConnection& config);
 

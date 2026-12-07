@@ -7,14 +7,17 @@
 
 namespace jointsysid {
 
+std::chrono::milliseconds commandTimeout(std::chrono::milliseconds transmit_period) {
+  return std::max(std::chrono::milliseconds(20), transmit_period * 4);
+}
+
 motor_control::MotorConfig makeMotorConfig(const MotorConnection& config) {
   motor_control::MotorConfig motor;
   motor.node = config.node;
   motor.command_id = config.command_id;
   motor.feedback_id = config.feedback_id;
   motor.feedback_timeout = config.feedback_timeout;
-  motor.command_timeout = std::max(std::chrono::milliseconds(20),
-                                   config.transmit_period * 4);
+  motor.command_timeout = commandTimeout(config.transmit_period);
   motor.disable_on_feedback_timeout = true;
   motor.feedback_continuity_enabled = config.feedback_continuity_enabled;
   return motor;
@@ -26,6 +29,7 @@ motor_control::CanConfig makeCanConfig(const MotorConnection& config) {
   can.interface_name = config.interface_name;
   can.bitrate = config.bitrate;
   can.transmit_period = config.transmit_period;
+  can.timing_sink = config.timing_sink;
   return can;
 }
 

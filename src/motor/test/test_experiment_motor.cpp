@@ -6,6 +6,7 @@
 #include <csignal>
 #include <memory>
 #include <string>
+#include <thread>
 #include "motor.hpp"
 #include "single_module_identification.hpp"
 #include "single_module_compensation.hpp"
@@ -20,6 +21,7 @@ struct Calls {
   int interrupt_at{0};
   bool report_fault{false};
   bool fail_enable{false};
+  int stall_at_command{0};
   double velocity{0.0};
   std::vector<motor_control::MotorCommand> sent_commands;
 };
@@ -33,6 +35,7 @@ class FailingFeedbackMotor : public jointsysid::IMotor {
   bool sendMitCommand(const motor_control::MotorCommand& command) override {
     ++calls_->commands;
     calls_->sent_commands.push_back(command);
+    if (calls_->commands == calls_->stall_at_command) std::this_thread::sleep_for(std::chrono::milliseconds(26));
     if (calls_->commands == calls_->interrupt_at) std::raise(SIGINT);
     return calls_->commands != calls_->fail_command_at;
   }
@@ -88,25 +91,30 @@ TEST(ExperimentMotor, RecordsSensorAndMitCommand) {
   std::vector<std::string> fields;
   std::istringstream values(row);
   for (std::string field; std::getline(values, field, ',');) fields.push_back(field);
-  ASSERT_GE(fields.size(), 22u);
+  ASSERT_GE(fields.size(), 38u);
   EXPECT_NEAR(std::stod(fields[21]), 0.42, 1e-12);
   EXPECT_EQ(fields[14], "excitation");
-  EXPECT_DOUBLE_EQ(std::stod(fields[0]), 0.0);
+  EXPECT_EQ(fields[0], fields[15]);
+  EXPECT_LE(std::stod(fields[15]), std::stod(fields[31]));
+  EXPECT_LE(std::stod(fields[31]), std::stod(fields[32]));
   EXPECT_NEAR(std::stod(fields[20]), std::stod(fields[6]) - config.excitation_kd * calls->velocity, 1e-12);
   bool nonzero_excitation = false;
   while (std::getline(csv, row)) {
     std::istringstream next(row);
     fields.clear();
     for (std::string field; std::getline(next, field, ',');) fields.push_back(field);
-    ASSERT_GE(fields.size(), 22u);
+    ASSERT_GE(fields.size(), 38u);
     EXPECT_EQ(fields[14], "excitation");
     if (std::abs(std::stod(fields[6])) > 1e-9) nonzero_excitation = true;
   }
   EXPECT_TRUE(nonzero_excitation);
+  csv.close();
   std::filesystem::remove_all(directory);
 }
 
-TEST(ExperimentMotor, DualMotorRecordsVelocityControlAndDisablesBoth) {
+class DualMotorLoadFeedforward : public testing::TestWithParam<double> {};
+
+TEST_P(DualMotorLoadFeedforward, RecordsAndAppliesSelectedGain) {
   auto tested_calls = std::make_shared<Calls>();
   auto drag_calls = std::make_shared<Calls>();
   drag_calls->velocity = 0.1;
@@ -121,6 +129,7 @@ TEST(ExperimentMotor, DualMotorRecordsVelocityControlAndDisablesBoth) {
   config.drag_kd = 1.0;
   config.drag_ki = 0.1;
   config.drag_error_derivative_gain = 0.01;
+  config.drag_load_feedforward_gain = GetParam();
   config.drag_integral_limit_nm = 0.5;
   config.drag_max_torque_nm = 2.0;
   config.drag_max_velocity_rad_s = 2.0;
@@ -140,17 +149,18 @@ TEST(ExperimentMotor, DualMotorRecordsVelocityControlAndDisablesBoth) {
   std::vector<std::string> fields;
   std::istringstream values(row);
   for (std::string field; std::getline(values, field, ',');) fields.push_back(field);
-  ASSERT_EQ(fields.size(), 31u);
-  EXPECT_DOUBLE_EQ(std::stod(fields[25]), 0.0);
-  EXPECT_NEAR(std::stod(fields[26]), -0.1, 1e-12);
-  EXPECT_NEAR(std::stod(fields[30]), -0.1, 1e-12);
+  ASSERT_EQ(fields.size(), 39u);
+  EXPECT_NEAR(std::stod(fields[25]), 0.2 * std::sin(3.141592653589793 * std::stod(fields[0])) +
+                                    0.1 * std::sin(2 * 3.141592653589793 * std::stod(fields[0])), 1e-12);
+  EXPECT_NEAR(std::stod(fields[26]), std::stod(fields[25]) - 0.1, 1e-12);
+  EXPECT_NEAR(std::stod(fields[30]), std::stod(fields[26]) + GetParam() * std::stod(fields[6]), 1e-12);
   const double first_error = std::stod(fields[26]);
   const double first_observed = std::stod(fields[15]);
   ASSERT_TRUE(static_cast<bool>(std::getline(csv, row)));
   fields.clear();
   std::istringstream next(row);
   for (std::string field; std::getline(next, field, ',');) fields.push_back(field);
-  ASSERT_EQ(fields.size(), 31u);
+  ASSERT_EQ(fields.size(), 39u);
   const double t = std::stod(fields[0]);
   const double dt = std::stod(fields[15]) - first_observed;
   const double expected_velocity = 0.2 * std::sin(2 * 3.141592653589793 * 0.5 * t) +
@@ -161,10 +171,18 @@ TEST(ExperimentMotor, DualMotorRecordsVelocityControlAndDisablesBoth) {
   EXPECT_NEAR(std::stod(fields[25]), expected_velocity, 1e-12);
   EXPECT_NEAR(std::stod(fields[27]), expected_i, 1e-10);
   EXPECT_NEAR(std::stod(fields[28]), expected_d, 1e-10);
-  EXPECT_NEAR(std::stod(fields[29]), expected_i + expected_d, 1e-10);
-  EXPECT_NEAR(std::stod(fields[30]), error_now + expected_i + expected_d, 1e-10);
+  const double expected_load = GetParam() * std::stod(fields[6]);
+  const double expected_feedforward = expected_i + expected_d + expected_load;
+  EXPECT_NEAR(std::stod(fields[38]), expected_load, 1e-10);
+  EXPECT_NEAR(std::stod(fields[29]), expected_feedforward, 1e-10);
+  EXPECT_NEAR(std::stod(fields[30]), error_now + expected_feedforward, 1e-10);
+  ASSERT_GE(drag_calls->sent_commands.size(), 3u);
+  EXPECT_NEAR(drag_calls->sent_commands[2].torque_nm, expected_feedforward, 1e-10);
+  csv.close();
   std::filesystem::remove_all(directory);
 }
+
+INSTANTIATE_TEST_SUITE_P(OffAndOn, DualMotorLoadFeedforward, testing::Values(0.0, -0.25));
 
 TEST(ExperimentMotor, DragCommandFailureStopsBothMotors) {
   auto tested_calls = std::make_shared<Calls>();
@@ -259,16 +277,21 @@ TEST(ExperimentMotor, CompensationRecordsReferenceFeedbackAndSensor) {
   std::istringstream values(row);
   std::vector<std::string> fields;
   for (std::string field; std::getline(values, field, ',');) fields.push_back(field);
-  ASSERT_EQ(fields.size(), 20u);
-  EXPECT_NEAR(std::stod(fields[6]), 0.0, 1e-12);
+  ASSERT_EQ(fields.size(), 24u);
+  EXPECT_EQ(fields[0], fields[19]);
+  EXPECT_LE(std::stod(fields[19]), std::stod(fields[20]));
+  EXPECT_LE(std::stod(fields[20]), std::stod(fields[21]));
+  EXPECT_NEAR(std::stod(fields[6]), config.torque_amplitude_nm *
+      std::sin(2 * 3.141592653589793 * config.excitation_frequency_hz * std::stod(fields[0])), 1e-12);
   EXPECT_NEAR(std::stod(fields[7]), 0.32, 1e-12);
-  EXPECT_NEAR(std::stod(fields[8]), 0.32, 1e-12);
+  EXPECT_NEAR(std::stod(fields[8]), std::stod(fields[6]) + 0.32, 1e-12);
   EXPECT_NEAR(std::stod(fields[10]), 0.42, 1e-12);
   EXPECT_EQ(fields[18], "trajectory");
   ASSERT_GE(calls->sent_commands.size(), 2u);
   EXPECT_DOUBLE_EQ(calls->sent_commands[1].kp, 0.0);
   EXPECT_DOUBLE_EQ(calls->sent_commands[1].kd, 0.0);
-  EXPECT_NEAR(calls->sent_commands[1].torque_nm, 0.32, 1e-12);
+  EXPECT_NEAR(calls->sent_commands[1].torque_nm, std::stod(fields[8]), 1e-12);
+  csv.close();
   std::filesystem::remove_all(directory);
 }
 
@@ -356,7 +379,7 @@ TEST(ExperimentMotor, FaultFeedbackStopsAndDisables) {
 }
 
 #ifndef _WIN32
-TEST(ExperimentMotor, RecordingFailureAbortsAndDisables) {
+TEST(ExperimentMotor, RecordingHeaderFailureDoesNotConnect) {
   auto calls = std::make_shared<Calls>();
   auto directory = std::filesystem::temp_directory_path() / "jointsysid_full_device_test";
   std::filesystem::remove_all(directory);
@@ -369,8 +392,8 @@ TEST(ExperimentMotor, RecordingFailureAbortsAndDisables) {
   raitdog_parameter_identification::SingleModuleIdentificationRunner runner(
       config, std::make_unique<FailingFeedbackMotor>(calls, false));
   EXPECT_NE(runner.run(), 0);
-  EXPECT_EQ(calls->disables, 1);
-  EXPECT_EQ(calls->closes, 1);
+  EXPECT_EQ(calls->connects, 0);
+  EXPECT_EQ(calls->commands, 0);
   std::filesystem::remove_all(directory);
 }
 #endif
@@ -396,5 +419,27 @@ TEST(ExperimentMotor, OutputCreationFailureDoesNotConnect) {
       config, std::make_unique<FailingFeedbackMotor>(calls));
   EXPECT_NE(runner.run(), 0);
   EXPECT_EQ(calls->connects, 0);
+  std::filesystem::remove_all(directory);
+}
+
+TEST(ExperimentMotor, CompensationDoesNotSubmitAnotherCommandAfterWatchdogGap) {
+  auto calls = std::make_shared<Calls>();
+  calls->stall_at_command = 2;
+  const auto directory = std::filesystem::temp_directory_path() / "jointsysid_watchdog_gap_test";
+  std::filesystem::remove_all(directory);
+  raitdog_parameter_identification::CompensationTestConfig config;
+  config.output_dir = directory;
+  config.duration_s = 0.10;
+  raitdog_parameter_identification::CompensationTestRunner runner(
+      config, std::make_unique<FailingFeedbackMotor>(calls, false));
+  EXPECT_NE(runner.run(), 0);
+  EXPECT_EQ(calls->commands, 2);
+  EXPECT_EQ(calls->disables, 1);
+  EXPECT_EQ(calls->closes, 1);
+  std::ifstream metadata(directory / "metadata.json");
+  std::ostringstream result;
+  result << metadata.rdbuf();
+  EXPECT_NE(result.str().find("command submission deadline missed"), std::string::npos);
+  metadata.close();
   std::filesystem::remove_all(directory);
 }

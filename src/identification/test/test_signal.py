@@ -30,16 +30,12 @@ def test_estimate_acceleration_rejects_non_increasing_timestamps() -> None:
         )
 
 
-def test_estimate_acceleration_rejects_nonuniform_timestamps() -> None:
-    with pytest.raises(ValueError, match="uniform"):
-        estimate_acceleration(
-            np.array([0.0, 0.1, 0.3, 0.4, 0.5]),
-            np.zeros((5, 1)),
-            method="savgol",
-            window=3,
-            polyorder=1,
-        )
-
+def test_estimate_acceleration_supports_jittered_loop_timestamps() -> None:
+    time = np.array([0.0, 0.001, 0.003, 0.0045, 0.007, 0.01, 0.012])
+    velocity = np.column_stack([3.0 * time + 1, -2.0 * time])
+    acceleration = estimate_acceleration(time, velocity, method="savgol", window=5, polyorder=2)
+    np.testing.assert_allclose(acceleration[:, 0], 3.0, atol=1e-10)
+    np.testing.assert_allclose(acceleration[:, 1], -2.0, atol=1e-10)
 
 @pytest.mark.parametrize("window, polyorder", [(4, 2), (5, 5), (3, 3)])
 def test_estimate_acceleration_rejects_invalid_savgol_configuration(

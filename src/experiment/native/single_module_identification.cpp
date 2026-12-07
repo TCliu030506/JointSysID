@@ -1,3 +1,4 @@
+#include "can_timing_log.hpp"
 #include "single_module_identification.hpp"
 
 #include <algorithm>
@@ -217,6 +218,7 @@ bool loadYamlConfig(const std::string &path, SingleModuleConfig &config,
         !readDouble("drag_kd", config.drag_kd) ||
         !readDouble("drag_ki", config.drag_ki) ||
         !readDouble("drag_error_derivative_gain", config.drag_error_derivative_gain) ||
+        !readDouble("drag_load_feedforward_gain", config.drag_load_feedforward_gain) ||
         !readDouble("drag_derivative_filter_s", config.drag_derivative_filter_s) ||
         !readDouble("drag_integral_limit_nm", config.drag_integral_limit_nm) ||
         !readDouble("drag_max_torque_nm", config.drag_max_torque_nm) ||
@@ -321,7 +323,8 @@ bool writeMetadata(const SingleModuleConfig &config,
   stream << ",\n  \"drag_enabled\": " << (config.drag_enabled ? "true" : "false")
          << ",\n  \"drag_node\": " << static_cast<int>(config.drag_node)
          << ",\n  \"drag_command_id\": " << config.drag_command_id
-         << ",\n  \"drag_feedback_id\": " << config.drag_feedback_id;
+         << ",\n  \"drag_feedback_id\": " << config.drag_feedback_id
+         << ",\n  \"drag_load_feedforward_gain\": " << config.drag_load_feedforward_gain;
   stream
          << ",\n  \"max_position_delta_rad\": " << config.max_position_delta_rad
          << ",\n  \"max_velocity_rad_s\": " << config.max_velocity_rad_s
@@ -414,6 +417,9 @@ bool SingleModuleIdentificationRunner::validate(const SingleModuleConfig &config
     error = "tested motor requires exactly one sine torque frequency and amplitude";
   else if (config.excitation_kp != 0.0 || config.excitation_kd != 0.0)
     error = "tested motor excitation kp and kd must both be zero";
+  else if (!std::isfinite(config.drag_load_feedforward_gain) ||
+           (!config.drag_enabled && config.drag_load_feedforward_gain != 0.0))
+    error = "drag_load_feedforward_gain must be finite and requires drag_enabled when nonzero";
   else if (config.drag_enabled && (config.drag_node == 0 || config.node == config.drag_node || config.command_id == config.drag_command_id ||
            config.feedback_id == config.drag_feedback_id || config.command_id == config.drag_feedback_id ||
            config.feedback_id == config.drag_command_id || config.drag_command_id == config.drag_feedback_id ||
@@ -452,8 +458,13 @@ bool SingleModuleIdentificationRunner::validate(const SingleModuleConfig &config
         error = "excitation frequencies must be finite and positive";
         return false;
       }
-      if (!std::isfinite(amplitude_nm) || !(amplitude_nm > 0.0)) {
-        error = "excitation amplitudes must be finite and positive";
+      if (!std::isfinite(amplitude_nm) || amplitude_nm < 0.0) {
+        error = "excitation amplitudes must be finite and non-negative";
+        return false;
+      }
+      if (config.drag_enabled &&
+          std::abs(config.drag_load_feedforward_gain) * amplitude_nm > config.drag_max_torque_nm) {
+        error = "peak drag load feedforward exceeds drag_max_torque_nm";
         return false;
       }
       if (frequency_hz >= config.sample_rate_hz / 2.0) {
@@ -640,6 +651,7 @@ int SingleModuleIdentificationRunner::run() {
                 << " feedback_id=0x" << config_.drag_feedback_id << std::dec
                 << " kd=" << config_.drag_kd << " ki=" << config_.drag_ki
                 << " derivative_gain=" << config_.drag_error_derivative_gain
+                << " load_feedforward_gain=" << config_.drag_load_feedforward_gain
                 << " derivative_filter_s=" << config_.drag_derivative_filter_s
                 << " integral_limit_nm=" << config_.drag_integral_limit_nm
                 << " max_torque_nm=" << config_.drag_max_torque_nm
@@ -676,8 +688,25 @@ int SingleModuleIdentificationRunner::run() {
          "mos_temperature_c,actual_state,error_code,error_rank,online,valid,phase,sample_observed_timestamp_s,"
          "target_position_rad,target_velocity_rad_s,kp,kd,mit_target_torque_nm,sensor_torque_nm,"
          "drag_position_rad,drag_velocity_rad_s,drag_feedback_torque_nm,drag_target_velocity_rad_s,"
-         "drag_speed_error_rad_s,drag_integral_torque_nm,drag_derivative_torque_nm,drag_feedforward_torque_nm,drag_mit_target_torque_nm\n";
+         "drag_speed_error_rad_s,drag_integral_torque_nm,drag_derivative_torque_nm,drag_feedforward_torque_nm,drag_mit_target_torque_nm,command_submit_begin_s,command_submit_end_s,drag_command_submit_begin_s,drag_command_submit_end_s,drag_feedback_received_timestamp_s,sensor_read_begin_s,sensor_read_end_s,drag_load_feedforward_nm\n";
   csv << std::setprecision(17);
+  csv.flush();
+  if (!csv) {
+    writeMetadata(config_, metadata_path, 0.0, "aborted", "data recording failed", 0);
+    return 1;
+  }
+
+  const auto planned_samples = std::ceil(config_.excitation_duration_s * config_.sample_rate_hz);
+  if (!std::isfinite(planned_samples) || planned_samples > 1000000) {
+    std::cerr << "run exceeds the one-million-sample recording capacity\n";
+    return 1;
+  }
+  SampleBuffer<39, 14> samples(static_cast<std::size_t>(planned_samples) + 2);
+  ExperimentPacer pacer;
+  if (!pacer.ready()) {
+    writeMetadata(config_, metadata_path, 0.0, "aborted", "high-resolution timer unavailable", 0);
+    return 1;
+  }
 
   if (!writeMetadata(config_, metadata_path, 0.0, "starting", "", 0)) {
     std::cerr << "failed to write metadata\n";
@@ -704,6 +733,24 @@ int SingleModuleIdentificationRunner::run() {
   connection.feedback_timeout = feedback_timeout;
   connection.transmit_period = std::chrono::milliseconds(config_.transmit_period_ms);
   connection.feedback_continuity_enabled = config_.feedback_continuity_enabled;
+  CanTimingLog can_timing;
+  auto trace_origin = ExperimentClock::now();
+  if (connection.backend == "kvaser") {
+    const double expected_events = std::ceil(config_.excitation_duration_s * 1000.0 /
+        config_.transmit_period_ms * (config_.drag_enabled ? 2.0 : 1.0) * 3.5);
+    if (expected_events > 4000000) {
+      std::cerr << "run exceeds CAN timing buffer capacity\n";
+      return 1;
+    }
+    if (!can_timing.open(std::filesystem::u8path(joinPath(config_.output_dir, "raw_measurements.can.csv")),
+                         static_cast<std::size_t>(expected_events) + 10000)) {
+      std::cerr << "failed to open CAN timing log\n";
+      return 1;
+    }
+    connection.timing_sink = [&](const motor_control::CanTimingEvent& event) noexcept {
+      can_timing.append(event);
+    };
+  }
   std::unique_ptr<jointsysid::IMotor> bus;
   std::unique_ptr<jointsysid::IMotor> drag;
   if (config_.drag_enabled && !motor_ && !drag_motor_) {
@@ -720,6 +767,7 @@ int SingleModuleIdentificationRunner::run() {
   }
   if (!bus->connect()) {
     writeMetadata(config_, metadata_path, 0.0, "aborted", "CAN open failed", 0);
+    can_timing.save(trace_origin);
     std::cerr << "CAN open failed: " << bus->lastError() << '\n';
     return 1;
   }
@@ -727,6 +775,7 @@ int SingleModuleIdentificationRunner::run() {
     bus->disable();
     bus->close();
     writeMetadata(config_, metadata_path, 0.0, "aborted", "drag motor connect failed", 0);
+    can_timing.save(trace_origin);
     std::cerr << "drag motor connect failed\n";
     return 1;
   }
@@ -752,8 +801,12 @@ int SingleModuleIdentificationRunner::run() {
     bus->close();
     const auto discontinuous_feedback =
         bus->statistics().discontinuous_feedback;
-    metadata_ok = writeMetadata(config_, metadata_path, initial_position, status, reason,
-                  discontinuous_feedback);
+    const bool can_saved = can_timing.save(trace_origin);
+    const bool saved = samples.save(csv, "excitation");
+    metadata_ok = writeMetadata(config_, metadata_path, initial_position,
+                  saved && can_saved ? status : "aborted",
+                  !saved ? "data recording failed" : !can_saved ? "CAN timing log incomplete" : reason,
+                  discontinuous_feedback) && saved && can_saved;
   };
 
   std::cout << "waiting for valid feedback from node " << static_cast<int>(config_.node)
@@ -805,14 +858,18 @@ int SingleModuleIdentificationRunner::run() {
     }
   }
 
-  const auto period = std::chrono::duration<double>(1.0 / config_.sample_rate_hz);
-  const auto start = std::chrono::steady_clock::now();
+  const auto period = std::chrono::ceil<ExperimentClock::duration>(
+      std::chrono::duration<double>(1.0 / config_.sample_rate_hz));
+  const auto start = ExperimentClock::now();
+  trace_origin = start;
   auto next_sample = start;
+  auto last_submit = start;
+  auto last_drag_submit = start;
+  const auto command_timeout = jointsysid::commandTimeout(connection.transmit_period);
   const auto end = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                   std::chrono::duration<double>(config_.excitation_duration_s));
   std::string stop_reason = "completed";
   bool completed = true;
-  std::uint64_t sample_index = 0;
   double drag_integral = 0.0;
   double drag_derivative = 0.0;
   double previous_error = 0.0;
@@ -821,8 +878,9 @@ int SingleModuleIdentificationRunner::run() {
   std::cout << "running single-module excitation; press Ctrl+C for safe stop\n";
   while (!stop_requested && std::chrono::steady_clock::now() < end) {
     const auto now = std::chrono::steady_clock::now();
-    const double timestamp_s = static_cast<double>(sample_index) / config_.sample_rate_hz;
+    const double timestamp_s = elapsedSeconds(now, start);
     state = bus->readState();
+    const auto state_observed = ExperimentClock::now();
     if (drag) drag_state = drag->readState();
     const double command_torque = multisineTorque(config_, timestamp_s);
     motor_control::MotorCommand command{};
@@ -835,7 +893,8 @@ int SingleModuleIdentificationRunner::run() {
     if (!health.running || !health.transport_open || health.statistics.transport_errors != 0) {
       completed = false;
       stop_reason = "CAN bus health failure";
-    } else if (!state || !state->valid || !state->online) {
+    } else if (!state || !state->valid || !state->online ||
+               ExperimentClock::now() - state->received_at > feedback_timeout) {
       completed = false;
       stop_reason = "feedback invalid or timed out";
     } else if (isFaulted(*state)) {
@@ -855,6 +914,7 @@ int SingleModuleIdentificationRunner::run() {
       completed = false;
       stop_reason = "torque safety limit exceeded";
     } else if (drag && (!drag_state || !drag_state->valid || !drag_state->online ||
+                        ExperimentClock::now() - drag_state->received_at > feedback_timeout ||
                         !drag->health().running || !drag->health().transport_open ||
                         drag->health().statistics.transport_errors != 0)) {
       completed = false;
@@ -869,7 +929,10 @@ int SingleModuleIdentificationRunner::run() {
     motor_control::MotorCommand drag_command{};
     double drag_error = 0.0;
     double derivative_torque = 0.0;
+    const double drag_load_feedforward = config_.drag_load_feedforward_gain * command_torque;
     double drag_total = 0.0;
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+    double drag_begin_s = missing, drag_end_s = missing;
     if (drag) {
       for (std::size_t i = 0; i < config_.drag_frequencies_hz.size(); ++i)
         drag_command.velocity_rad_s += config_.drag_amplitudes_rad_s[i] *
@@ -888,74 +951,81 @@ int SingleModuleIdentificationRunner::run() {
       have_previous_error = true;
       derivative_torque = config_.drag_error_derivative_gain * drag_derivative;
       drag_command.kd = config_.drag_kd;
-      drag_command.torque_nm = drag_integral + derivative_torque;
+      drag_command.torque_nm = drag_integral + derivative_torque + drag_load_feedforward;
       drag_total = drag_command.torque_nm + drag_command.kd * drag_error;
       if (!std::isfinite(drag_total) || std::abs(drag_total) > config_.drag_max_torque_nm ||
+          (config_.drag_load_feedforward_gain != 0.0 &&
+           std::abs(drag_command.torque_nm) > config_.drag_max_torque_nm) ||
           std::abs(drag_command.velocity_rad_s) > config_.drag_max_velocity_rad_s) {
         completed = false;
         stop_reason = "drag target torque or velocity safety limit exceeded";
         break;
       }
-      if (!drag->sendMitCommand(drag_command)) {
+      const auto drag_begin = ExperimentClock::now();
+      if (drag_begin - last_drag_submit >= command_timeout) {
         completed = false;
-        stop_reason = "drag command transmission failed";
+        stop_reason = "drag command submission deadline missed";
         break;
       }
+      if (!drag->sendMitCommand(drag_command)) {
+        completed = false;
+        stop_reason = "drag command submission failed";
+        break;
+      }
+      drag_begin_s = elapsedSeconds(drag_begin, start);
+      drag_end_s = elapsedSeconds(ExperimentClock::now(), start);
+      last_drag_submit = drag_begin;
+    }
+    const auto submit_begin = ExperimentClock::now();
+    if (submit_begin - last_submit >= command_timeout) {
+      completed = false;
+      stop_reason = "command submission deadline missed";
+      break;
     }
     if (!bus->sendMitCommand(command)) {
       completed = false;
-      stop_reason = "command transmission failed";
+      stop_reason = "command submission failed";
       break;
     }
+    const auto submit_end = ExperimentClock::now();
+    last_submit = submit_begin;
 
-    const double feedback_timestamp_s =
-        std::chrono::duration<double>(state->received_at - start).count();
-    const double feedback_age_ms =
-        std::chrono::duration<double, std::milli>(now - state->received_at).count();
-    const auto motor_temperature = state->motor_temperature_c
-                                       ? std::to_string(*state->motor_temperature_c)
-                                       : "";
-    const auto mos_temperature = state->mos_temperature_c
-                                    ? std::to_string(*state->mos_temperature_c)
-                                    : "";
+    const auto sensor_begin = ExperimentClock::now();
+    const auto sensor_torque = sensor_ ? sensor_->readTorqueNm() : std::nullopt;
+    const auto sensor_end = ExperimentClock::now();
     const double mit_torque = command.torque_nm + command.kp * (command.position_rad - state->position_rad)
                             + command.kd * (command.velocity_rad_s - state->velocity_rad_s);
-    const auto sensor_torque = sensor_ ? sensor_->readTorqueNm() : std::nullopt;
-    csv << timestamp_s << ',' << feedback_timestamp_s << ',' << feedback_age_ms << ','
-        << state->position_rad << ',' << state->velocity_rad_s << ',' << state->torque_nm << ','
-        << command_torque << ',' << motor_temperature << ',' << mos_temperature << ','
-        << static_cast<int>(state->actual_state) << ','
-        << static_cast<int>(state->error_code) << ',' << static_cast<int>(state->error_rank)
-        << ',' << state->online << ',' << state->valid << ','
-        << "excitation"
-        << ',' << std::chrono::duration<double>(now - start).count()
-        << ',' << command.position_rad << ',' << command.velocity_rad_s << ',' << command.kp << ',' << command.kd
-        << ',' << mit_torque << ',';
-    if (sensor_torque && std::isfinite(*sensor_torque)) csv << *sensor_torque;
-    if (drag) {
-      csv << ',' << drag_state->position_rad << ',' << drag_state->velocity_rad_s << ',' << drag_state->torque_nm
-          << ',' << drag_command.velocity_rad_s << ',' << drag_error << ',' << drag_integral << ',' << derivative_torque
-          << ',' << drag_command.torque_nm << ',' << drag_total;
-    } else csv << ",,,,,,,,,";
-    csv << '\n';
-
-    if (!csv) {
+    if (!samples.append({
+        timestamp_s, elapsedSeconds(state->received_at, start),
+        1000 * elapsedSeconds(state_observed, state->received_at), state->position_rad,
+        state->velocity_rad_s, state->torque_nm, command_torque,
+        state->motor_temperature_c.value_or(missing), state->mos_temperature_c.value_or(missing),
+        double(state->actual_state), double(state->error_code), double(state->error_rank),
+        double(state->online), double(state->valid), missing, timestamp_s,
+        command.position_rad, command.velocity_rad_s, command.kp, command.kd,
+        mit_torque, sensor_torque.value_or(missing),
+        drag ? drag_state->position_rad : missing, drag ? drag_state->velocity_rad_s : missing,
+        drag ? drag_state->torque_nm : missing, drag ? drag_command.velocity_rad_s : missing,
+        drag ? drag_error : missing, drag ? drag_integral : missing, drag ? derivative_torque : missing,
+        drag ? drag_command.torque_nm : missing, drag ? drag_total : missing,
+        elapsedSeconds(submit_begin, start), elapsedSeconds(submit_end, start), drag_begin_s, drag_end_s,
+        drag ? elapsedSeconds(drag_state->received_at, start) : missing,
+        sensor_ ? elapsedSeconds(sensor_begin, start) : missing,
+        sensor_ ? elapsedSeconds(sensor_end, start) : missing,
+        drag ? drag_load_feedforward : missing})) {
       completed = false;
-      stop_reason = "data recording failed";
+      stop_reason = "sample buffer exhausted";
       break;
     }
-    ++sample_index;
-    next_sample += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
-    std::this_thread::sleep_until(next_sample);
+    if (!pacer.waitNext(next_sample, period)) {
+      completed = false;
+      stop_reason = "high-resolution timer failed";
+      break;
+    }
   }
   if (stop_requested) {
     completed = false;
     stop_reason = "stop requested";
-  }
-  csv.flush();
-  if (!csv) {
-    completed = false;
-    stop_reason = "data recording failed";
   }
   safeShutdown(completed ? "completed" : "aborted", stop_reason);
   const auto discontinuous_feedback =

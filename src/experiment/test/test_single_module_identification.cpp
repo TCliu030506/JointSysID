@@ -157,3 +157,37 @@ TEST(SingleModuleIdentification, RejectsNonzeroTestedMotorGainsAndMultiFrequency
   config.excitation_amplitudes_nm = {1.0, 1.0};
   EXPECT_FALSE(SingleModuleIdentificationRunner::validate(config, error));
 }
+
+TEST(SingleModuleIdentification, AllowsZeroTorqueBaselineAndRejectsNegativeAmplitude) {
+  using namespace raitdog_parameter_identification;
+  SingleModuleConfig config;
+  std::string error;
+  config.excitation_amplitudes_nm = {0.0};
+  ASSERT_TRUE(SingleModuleIdentificationRunner::validate(config, error)) << error;
+  EXPECT_DOUBLE_EQ(SingleModuleIdentificationRunner::multisineTorque(config, 0.75), 0.0);
+  config.excitation_amplitudes_nm = {-0.1};
+  EXPECT_FALSE(SingleModuleIdentificationRunner::validate(config, error));
+}
+
+TEST(SingleModuleIdentification, RejectsUnsafeLoadFeedforwardSettings) {
+  using namespace raitdog_parameter_identification;
+  SingleModuleConfig config;
+  std::string error;
+  config.drag_load_feedforward_gain = -0.1;
+  EXPECT_FALSE(SingleModuleIdentificationRunner::validate(config, error));
+  EXPECT_NE(error.find("requires drag_enabled"), std::string::npos);
+
+  config.drag_enabled = true;
+  config.drag_frequencies_hz = {0.5};
+  config.drag_amplitudes_rad_s = {0.25};
+  config.drag_kd = 16;
+  config.drag_integral_limit_nm = 0.3;
+  config.drag_max_torque_nm = 1.0;
+  config.drag_max_velocity_rad_s = 2.0;
+  config.drag_max_temperature_c = 80.0;
+  EXPECT_TRUE(SingleModuleIdentificationRunner::validate(config, error)) << error;
+
+  config.drag_load_feedforward_gain = 10.0;
+  EXPECT_FALSE(SingleModuleIdentificationRunner::validate(config, error));
+  EXPECT_NE(error.find("exceeds drag_max_torque_nm"), std::string::npos);
+}

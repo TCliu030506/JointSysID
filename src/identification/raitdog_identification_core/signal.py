@@ -31,8 +31,6 @@ def estimate_acceleration(
     intervals = np.diff(timestamps)
     if timestamps.size < 2 or np.any(intervals <= 0):
         raise ValueError("time_s: values must be strictly increasing")
-    if not np.allclose(intervals, intervals[0], rtol=1e-9, atol=0.0):
-        raise ValueError("time_s: Savitzky-Golay filtering requires uniform sample spacing")
     if method != "savgol":
         raise ValueError(f"method: expected 'savgol', got {method!r}")
     if not isinstance(window, int) or window <= polyorder or window % 2 == 0:
@@ -42,15 +40,27 @@ def estimate_acceleration(
     if window > timestamps.size:
         raise ValueError("window: cannot exceed the number of samples")
 
-    return savgol_filter(
-        velocity,
+    # The measured loop clock has jitter. Filter on a uniform grid and return
+    # acceleration at the original sample times for the torque regression.
+    uniform = np.allclose(intervals, intervals[0], rtol=1e-9, atol=0.0)
+    filter_time = timestamps if uniform else np.linspace(timestamps[0], timestamps[-1], timestamps.size)
+    filter_velocity = velocity if uniform else np.column_stack([
+        np.interp(filter_time, timestamps, joint_velocity) for joint_velocity in velocity.T
+    ])
+    acceleration = savgol_filter(
+        filter_velocity,
         window_length=window,
         polyorder=polyorder,
         deriv=1,
-        delta=float(intervals[0]),
+        delta=float(filter_time[1] - filter_time[0]),
         axis=0,
         mode="interp",
     )
+    if uniform:
+        return acceleration
+    return np.column_stack([
+        np.interp(timestamps, filter_time, joint_acceleration) for joint_acceleration in acceleration.T
+    ])
 
 
 def select_valid_samples(
